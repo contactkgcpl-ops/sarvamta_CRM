@@ -36,16 +36,20 @@ export function errorHandler(
     if (err.code === 'P2025') {
       return res.status(404).json({
         success: false,
-        message: 'Record not found in database.'
+        message: 'Record not found in database.',
+        errors: [{ message: 'Record not found in database.' }]
       });
     }
   }
 
   const statusCode = err.statusCode || (res.statusCode !== 200 ? res.statusCode : 500);
+  const message = err.message || 'Internal Server Error';
+  const errors = Array.isArray(err.errors) && err.errors.length > 0 ? err.errors : [{ message }];
 
   return res.status(statusCode).json({
     success: false,
-    message: err.message || 'Internal Server Error'
+    message,
+    errors
   });
 }
 

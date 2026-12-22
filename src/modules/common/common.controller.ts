@@ -5,7 +5,7 @@ import { CommonService } from './common.service';
 export class CommonController {
   static async search(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const results = await CommonService.globalSearch(req.user!.companyId, req.query.q as string);
+      const results = await CommonService.globalSearch(req.user!.companyId, req.query.q as string, req.user);
       return res.json({ success: true, data: results });
     } catch (err) { next(err); }
   }

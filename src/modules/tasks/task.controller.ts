@@ -4,6 +4,15 @@ import { TaskService } from './task.service';
 import { logActivity } from '../../services/audit.service';
 
 export class TaskController {
+  static async getAssignees(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const assignees = await TaskService.getAssignees(req.user!);
+      return res.json({ success: true, data: assignees });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async getTasks(req: AuthRequest, res: Response, next: NextFunction) {
     try {
       const result = await TaskService.getTasks(req.user!, req.query as any);

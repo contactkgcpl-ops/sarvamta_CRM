@@ -1,11 +1,19 @@
 import { prisma } from '../../config/db';
+import { AuthenticatedUser } from '../../middleware/auth.middleware';
+import { getVisibleUserIds } from '../../services/hierarchy.service';
 
 export class CommonService {
-  static async globalSearch(companyId: string, q: string) {
+  static async globalSearch(companyId: string, q: string, actor?: AuthenticatedUser) {
     if (!q || q.trim().length < 2) return { results: [] };
     const query = q.trim();
 
-    const [customers, suppliers, items, leads, salesOrders, purchaseOrders, invoices] = await Promise.all([
+    const visibleUserIds = actor ? await getVisibleUserIds(actor) : null;
+    const taskScopeWhere: any =
+      visibleUserIds !== null
+        ? { OR: [{ assignedToId: { in: visibleUserIds } }, { createdById: { in: visibleUserIds } }] }
+        : {};
+
+    const [customers, suppliers, items, leads, salesOrders, purchaseOrders, invoices, tasks] = await Promise.all([
       prisma.customer.findMany({
         where: {
           companyId,
@@ -76,6 +84,23 @@ export class CommonService {
         },
         take: 5,
         select: { id: true, invoiceNumber: true, grandTotal: true, paymentStatus: true }
+      }),
+      prisma.task.findMany({
+        where: {
+          AND: [
+            { companyId },
+            ...(Object.keys(taskScopeWhere).length > 0 ? [taskScopeWhere] : []),
+            {
+              OR: [
+                { taskNumber: { contains: query } },
+                { title: { contains: query } },
+                { description: { contains: query } }
+              ]
+            }
+          ]
+        },
+        take: 5,
+        select: { id: true, taskNumber: true, title: true, status: true, priority: true }
       })
     ]);
 
@@ -86,7 +111,8 @@ export class CommonService {
       leads: leads.map(l => ({ type: 'Lead', title: l.leadName, subtitle: `${l.companyName || ''} - ${l.status}`, id: l.id, link: `/crm/leads` })),
       salesOrders: salesOrders.map(so => ({ type: 'Sales Order', title: so.orderNumber, subtitle: `Total: ₹${Number(so.grandTotal).toLocaleString()} (${so.status})`, id: so.id, link: `/sales/orders` })),
       purchaseOrders: purchaseOrders.map(po => ({ type: 'Purchase Order', title: po.poNumber, subtitle: `Total: ₹${Number(po.grandTotal).toLocaleString()} (${po.status})`, id: po.id, link: `/purchase/orders` })),
-      invoices: invoices.map(inv => ({ type: 'Invoice', title: inv.invoiceNumber, subtitle: `Total: ₹${Number(inv.grandTotal).toLocaleString()} (${inv.paymentStatus})`, id: inv.id, link: `/sales/invoices` }))
+      invoices: invoices.map(inv => ({ type: 'Invoice', title: inv.invoiceNumber, subtitle: `Total: ₹${Number(inv.grandTotal).toLocaleString()} (${inv.paymentStatus})`, id: inv.id, link: `/sales/invoices` })),
+      tasks: tasks.map(t => ({ type: 'Task', title: t.title, subtitle: `${t.taskNumber} (${t.status} • ${t.priority})`, id: t.id, link: `/tasks/${t.id}` }))
     };
   }
 

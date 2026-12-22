@@ -7,6 +7,7 @@ const router = Router();
 // All authenticated users can add and manage tasks within their hierarchy scope
 router.use(authenticateToken);
 
+router.get('/assignees', TaskController.getAssignees);
 router.get('/my-tasks', TaskController.getMyTasks);
 router.get('/team-tasks', TaskController.getTeamTasks);
 router.get('/summary', TaskController.getSummary);

@@ -1769,13 +1769,13 @@ model Task {
   dueDate      DateTime?
   completedAt  DateTime?
   createdById  String
-  assignedToId String
+  assignedToId String?
   remarks      String?
   createdAt    DateTime      @default(now())
   updatedAt    DateTime      @updatedAt
   company      Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
   createdBy    User          @relation("CreatedTasks", fields: [createdById], references: [id])
-  assignedTo   User          @relation("AssignedTasks", fields: [assignedToId], references: [id])
+  assignedTo   User?         @relation("AssignedTasks", fields: [assignedToId], references: [id], onDelete: SetNull)
   comments     TaskComment[]
 
   @@unique([companyId, taskNumber])
