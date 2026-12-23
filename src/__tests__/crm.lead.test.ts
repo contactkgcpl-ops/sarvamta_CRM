@@ -42,10 +42,7 @@ describe('PHASE 1.1 — CRM Lead Management Test Suite', () => {
         whatsapp: testMobile,
         email: testEmail,
         source: 'INDIAMART',
-        interestedIn: 'Machinery',
         requirementDetails: 'High-speed CNC milling machine for precision automotive parts',
-        estimatedBudget: 4500000,
-        expectedOrderValue: 4200000,
         expectedClosingDate: '2026-12-31',
         priority: 'HIGH',
         notes: 'Client looking for immediate supply within 4 weeks'
@@ -57,7 +54,6 @@ describe('PHASE 1.1 — CRM Lead Management Test Suite', () => {
     expect(res.body.data.leadNumber).toBeDefined();
     expect(res.body.data.status).toBe('NEW');
     expect(res.body.data.priority).toBe('HIGH');
-    expect(Number(res.body.data.expectedOrderValue)).toBe(4200000);
 
     testLeadId = res.body.data.id;
     testLeadNumber = res.body.data.leadNumber;
@@ -109,13 +105,13 @@ describe('PHASE 1.1 — CRM Lead Management Test Suite', () => {
       .put(`/api/v1/crm/leads/${testLeadId}`)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({
-        expectedOrderValue: 4400000,
+        priority: 'MEDIUM',
         notes: 'Client requested comprehensive quote including installation'
       });
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(Number(res.body.data.expectedOrderValue)).toBe(4400000);
+    expect(res.body.data.priority).toBe('MEDIUM');
   });
 
   it('Test B2: Change status from NEW to CONTACTED, then to ONGOING', async () => {

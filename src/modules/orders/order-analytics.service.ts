@@ -99,7 +99,7 @@ export class OrderAnalyticsService {
     if (filter.productId && filter.productId !== 'ALL') {
       where.items = {
         some: {
-          productId: filter.productId
+          itemId: filter.productId
         }
       };
     }
@@ -422,25 +422,24 @@ export class OrderAnalyticsService {
       select: {
         id: true,
         salesOrderId: true,
-        productId: true,
+        itemId: true,
         productCodeSnapshot: true,
         productNameSnapshot: true,
         quantity: true,
         unit: true,
         totalAmount: true,
-        product: {
+        item: {
           select: {
             id: true,
-            productCode: true,
-            productName: true,
-            baseUnit: true,
-            category: true
+            itemCode: true,
+            name: true,
+            unit: true
           }
         }
       }
     });
 
-    // Group items by product
+    // Group items by item / snapshot name
     const productMap = new Map<string, {
       productId: string | null;
       productName: string;
@@ -452,14 +451,14 @@ export class OrderAnalyticsService {
     }>();
 
     items.forEach((it) => {
-      const key = it.productId || it.productNameSnapshot || 'Unknown';
-      const pName = it.productNameSnapshot || it.product?.productName || 'Unnamed Product';
-      const pCode = it.productCodeSnapshot || it.product?.productCode || '-';
-      const unit = it.unit || it.product?.baseUnit || 'KG';
+      const key = it.itemId || it.productNameSnapshot || 'Unknown';
+      const pName = it.productNameSnapshot || it.item?.name || 'Unnamed Product';
+      const pCode = it.productCodeSnapshot || it.item?.itemCode || '-';
+      const unit = it.unit || it.item?.unit || 'KG';
 
       if (!productMap.has(key)) {
         productMap.set(key, {
-          productId: it.productId,
+          productId: it.itemId,
           productName: pName,
           productCode: pCode,
           unit,
@@ -734,8 +733,7 @@ export class OrderAnalyticsService {
             id: true,
             productNameSnapshot: true,
             quantity: true,
-            unit: true,
-            product: { select: { productName: true } }
+            unit: true
           }
         }
       },
@@ -756,7 +754,7 @@ export class OrderAnalyticsService {
         customerName: o.customer?.name || 'Customer',
         customerPhone: o.customer?.phone || '-',
         assignedToName: o.assignedTo ? `${o.assignedTo.firstName} ${o.assignedTo.lastName}` : 'Unassigned',
-        productSummary: o.items.map((i) => `${i.productNameSnapshot || i.product?.productName} (${i.quantity} ${i.unit})`).join(', ')
+        productSummary: o.items.map((i) => `${i.productNameSnapshot || 'Item'} (${i.quantity} ${i.unit})`).join(', ')
       }))
     };
   }
@@ -895,8 +893,7 @@ export class OrderAnalyticsService {
             id: true,
             productNameSnapshot: true,
             quantity: true,
-            unit: true,
-            product: { select: { productName: true } }
+            unit: true
           }
         }
       },
@@ -915,7 +912,7 @@ export class OrderAnalyticsService {
         status: o.status,
         paymentStatus: o.paymentStatus,
         assignedToName: o.assignedTo ? `${o.assignedTo.firstName} ${o.assignedTo.lastName}` : 'Unassigned',
-        productSummary: o.items.map((i) => i.productNameSnapshot || i.product?.productName).filter(Boolean).join(', ') || 'No items'
+        productSummary: o.items.map((i) => i.productNameSnapshot).filter(Boolean).join(', ') || 'No items'
       }))
     };
   }

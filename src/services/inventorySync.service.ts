@@ -53,25 +53,10 @@ export class InventorySyncService {
     companyId: string,
     params: EnsureRawMaterialItemParams
   ) {
-    let rmCode = params.materialCode?.trim() || null;
-    let rmName = params.name?.trim() || null;
-    let unit = params.unit?.trim().toUpperCase() || 'KG';
-    let standardCost = Number(params.standardCost || 0);
-
-    if (params.rawMaterialId) {
-      const rm = await db.rawMaterial.findFirst({
-        where: { id: params.rawMaterialId, companyId }
-      });
-      if (rm) {
-        rmCode = rmCode || rm.materialCode;
-        rmName = rmName || rm.name;
-        unit = params.unit?.trim().toUpperCase() || rm.unit || 'KG';
-        standardCost =
-          params.standardCost !== undefined && params.standardCost !== null
-            ? Number(params.standardCost)
-            : Number(rm.standardCost || 0);
-      }
-    }
+    const rmCode = params.materialCode?.trim() || null;
+    const rmName = params.name?.trim() || null;
+    const unit = params.unit?.trim().toUpperCase() || 'KG';
+    const standardCost = Number(params.standardCost || 0);
 
     if (!rmCode && !rmName) return null;
 
@@ -137,31 +122,10 @@ export class InventorySyncService {
     let description: string | null = null;
     let productType = 'FG';
     let barcode: string | null = null;
-    let hsnCode: string | null = null;
-    let gstRate = 18;
-    let trackBatch = true;
-    let trackExpiry = false;
-
-    if (params.productId) {
-      const product = await db.product.findFirst({
-        where: { id: params.productId, companyId }
-      });
-      if (product) {
-        prodCode = prodCode || product.productCode;
-        prodName = prodName || product.productName;
-        unit = params.unit?.trim().toUpperCase() || product.baseUnit || 'KG';
-        sellingPrice = params.sellingPrice !== undefined && params.sellingPrice !== null
-          ? Number(params.sellingPrice)
-          : Number(product.sellingPrice || 0);
-        description = product.description || null;
-        productType = (product.productType || 'FG').toUpperCase();
-        barcode = product.barcode || null;
-        hsnCode = product.hsnCode || null;
-        gstRate = Number(product.gstRate ?? 18);
-        trackBatch = product.trackBatch ?? true;
-        trackExpiry = product.trackExpiry ?? false;
-      }
-    }
+    const hsnCode: string | null = null;
+    const gstRate = 18;
+    const trackBatch = true;
+    const trackExpiry = false;
 
     if (!prodCode && !prodName) {
       return null;
@@ -262,8 +226,7 @@ export class InventorySyncService {
     const batches = await db.stockBatch.findMany({
       where,
       include: {
-        warehouse: { select: { id: true, name: true, code: true } },
-        variant: { select: { id: true, packLabel: true, sku: true, packUnit: true, packWeight: true } }
+        warehouse: { select: { id: true, name: true, code: true } }
       },
       orderBy: { createdAt: 'asc' }
     });
@@ -298,54 +261,34 @@ export class InventorySyncService {
   }
 
   /**
-   * Backfills Inventory Items for all existing Products and links existing SalesOrderItems.
+   * Links unlinked SalesOrderItems that have a text snapshot to Inventory Items.
    */
   static async syncAllProductsAndOrderItems(companyId: string) {
-    const products = await prisma.product.findMany({ where: { companyId } });
-    const productToItemMap = new Map<string, string>();
-
-    for (const p of products) {
-      const item = await this.ensureItemForProduct(prisma, companyId, {
-        productId: p.id,
-        productCode: p.productCode,
-        productName: p.productName,
-        unit: p.baseUnit,
-        sellingPrice: Number(p.sellingPrice || 0)
-      });
-      if (item) {
-        productToItemMap.set(p.id, item.id);
-      }
-    }
-
     const unlinkedOrderItems = await prisma.salesOrderItem.findMany({
       where: {
         salesOrder: { companyId },
         itemId: null,
-        productId: { not: null }
+        productNameSnapshot: { not: null }
       }
     });
 
+    let linkedOrderItems = 0;
     for (const soi of unlinkedOrderItems) {
-      if (!soi.productId) continue;
-      let resolvedItemId = productToItemMap.get(soi.productId);
-      if (!resolvedItemId) {
-        const item = await this.ensureItemForProduct(prisma, companyId, {
-          productId: soi.productId,
-          productCode: soi.productCodeSnapshot,
-          productName: soi.productNameSnapshot,
-          unit: soi.unit,
-          sellingPrice: Number(soi.unitRate || 0)
-        });
-        resolvedItemId = item?.id;
-      }
-      if (resolvedItemId) {
+      const item = await this.ensureItemForProduct(prisma, companyId, {
+        productCode: soi.productCodeSnapshot,
+        productName: soi.productNameSnapshot,
+        unit: soi.unit,
+        sellingPrice: Number(soi.unitRate || 0)
+      });
+      if (item?.id) {
         await prisma.salesOrderItem.update({
           where: { id: soi.id },
-          data: { itemId: resolvedItemId }
+          data: { itemId: item.id }
         });
+        linkedOrderItems += 1;
       }
     }
 
-    return { syncedProducts: products.length, linkedOrderItems: unlinkedOrderItems.length };
+    return { syncedProducts: 0, linkedOrderItems };
   }
 }

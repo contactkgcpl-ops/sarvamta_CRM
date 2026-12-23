@@ -64,15 +64,14 @@ export class PurchaseService {
     const grnItems = await prisma.gRNItem.findMany({
       where: {
         grn: grnWhere,
-        ...(productId ? { OR: [{ itemId: productId }, { productId }] } : {})
+        ...(productId ? { itemId: productId } : {})
       },
       select: {
         acceptedQuantity: true,
         rejectedQuantity: true,
         unitRate: true,
         productName: true,
-        itemId: true,
-        productId: true
+        itemId: true
       }
     });
 
@@ -326,7 +325,6 @@ export class PurchaseService {
         VendorProduct: {
           include: {
             item: { select: { name: true, itemCode: true, unit: true, purchasePrice: true } },
-            Product: { select: { productName: true, productCode: true, baseUnit: true } },
             priceHistory: { orderBy: { changeDate: 'desc' } }
           }
         },
@@ -553,7 +551,7 @@ export class PurchaseService {
     const { supplierId, productId, itemId, search, status } = query;
     const where: any = { companyId };
     if (supplierId) where.supplierId = supplierId;
-    if (productId) where.productId = productId;
+    if (productId) where.itemId = productId;
     if (itemId) where.itemId = itemId;
     if (status) where.status = status;
     if (search) {
@@ -569,7 +567,6 @@ export class PurchaseService {
       include: {
         Supplier: { select: { id: true, name: true, supplierCode: true } },
         item: { select: { id: true, name: true, itemCode: true, unit: true, purchasePrice: true } },
-        Product: { select: { id: true, productName: true, productCode: true, baseUnit: true } },
         priceHistory: { orderBy: { changeDate: 'desc' } }
       },
       orderBy: { createdAt: 'desc' }
@@ -577,8 +574,7 @@ export class PurchaseService {
   }
 
   static async addVendorProduct(companyId: string, data: any, userId?: string) {
-    let itemId = data.itemId;
-    let productId = data.productId;
+    const itemId = data.itemId;
     let productName = data.productName;
     let productCode = data.productCode;
 
@@ -591,24 +587,24 @@ export class PurchaseService {
       }
     }
 
-    // If productId provided, lookup product
-    if (productId && (!productName || !productCode)) {
-      const prd = await prisma.product.findUnique({ where: { id: productId } });
-      if (prd) {
-        productName = prd.productName;
-        productCode = prd.productCode;
-      }
-    }
-
     // Upsert or create VendorProduct
-    const existing = await prisma.vendorProduct.findFirst({
-      where: {
-        companyId,
-        supplierId: data.supplierId,
-        ...(itemId ? { itemId } : {}),
-        ...(productId ? { productId } : {})
-      }
-    });
+    const existing = itemId
+      ? await prisma.vendorProduct.findFirst({
+          where: {
+            companyId,
+            supplierId: data.supplierId,
+            itemId
+          }
+        })
+      : productName
+        ? await prisma.vendorProduct.findFirst({
+            where: {
+              companyId,
+              supplierId: data.supplierId,
+              productName: productName.trim()
+            }
+          })
+        : null;
 
     const purchasePrice = Number(data.purchasePrice || 0);
 
@@ -654,8 +650,7 @@ export class PurchaseService {
         data: {
           companyId,
           supplierId: data.supplierId,
-          itemId,
-          productId,
+          itemId: itemId || null,
           productName: productName || 'Material / SKU',
           productCode: productCode || 'SKU-001',
           vendorProductCode: data.vendorProductCode,
@@ -835,7 +830,6 @@ export class PurchaseService {
         items: {
           create: (data.items || []).map((it: any) => ({
             itemId: it.itemId || undefined,
-            productId: it.productId || undefined,
             productName: it.productName || it.name || 'Requested Item',
             productCode: it.productCode || it.itemCode || 'SKU',
             quantity: Number(it.quantity || 1),
@@ -883,7 +877,6 @@ export class PurchaseService {
       specialInstructions: `Created from Requisition ${pr.prNumber}. Reason: ${pr.reason || 'N/A'}`,
       items: pr.items.map(it => ({
         itemId: it.itemId,
-        productId: it.productId,
         productName: it.productName,
         productCode: it.productCode,
         quantity: Number(it.quantity),
@@ -919,36 +912,18 @@ export class PurchaseService {
       'READY_FOR_DELIVERY'
     ];
 
-    const [openOrders, products, initialItems, pendingPOItems, vendorProducts] = await Promise.all([
+    const [openOrders, initialItems, pendingPOItems, vendorProducts] = await Promise.all([
       prisma.salesOrder.findMany({
         where: { companyId, status: { in: activeStatuses } },
         include: {
           customer: { select: { id: true, name: true } },
           items: {
             include: {
-              product: true,
-              variant: true,
               item: true
             }
           }
         },
         orderBy: { orderDate: 'asc' }
-      }),
-      prisma.product.findMany({
-        where: { companyId },
-        include: {
-          recipes: {
-            include: {
-              items: {
-                include: {
-                  materialProduct: true,
-                  rawMaterial: true
-                }
-              }
-            },
-            orderBy: { recipeVersion: 'desc' }
-          }
-        }
       }),
       prisma.item.findMany({
         where: { companyId, isActive: true },
@@ -977,62 +952,19 @@ export class PurchaseService {
       })
     ]);
 
-    const productById = new Map(products.map((p) => [p.id, p]));
     let syncedNewItem = false;
 
-    // Ensure every raw material referenced in recipes of open order products has an Inventory Item
+    // Ensure every item referenced in open orders has an Inventory Item
     for (const order of openOrders) {
       for (const soi of order.items) {
-        if (!soi.itemId && (soi.productId || soi.productNameSnapshot)) {
+        if (!soi.itemId && soi.productNameSnapshot) {
           const synced = await InventorySyncService.ensureItemForProduct(prisma, companyId, {
-            productId: soi.productId,
-            productCode: soi.product?.productCode || soi.productCodeSnapshot,
-            productName: soi.product?.productName || soi.productNameSnapshot,
-            unit: soi.product?.baseUnit || soi.unit,
-            sellingPrice: Number(soi.product?.sellingPrice ?? soi.unitRate ?? 0)
+            productCode: soi.productCodeSnapshot,
+            productName: soi.productNameSnapshot,
+            unit: soi.unit,
+            sellingPrice: Number(soi.unitRate ?? 0)
           });
           if (synced) syncedNewItem = true;
-        }
-        const prod = soi.productId ? productById.get(soi.productId) : undefined;
-        const recipe = prod?.recipes?.find((r) => r.status === 'ACTIVE') || prod?.recipes?.find((r) => r.items.length > 0);
-        if (recipe) {
-          for (const ri of recipe.items) {
-            if (ri.materialProduct) {
-              const mp = ri.materialProduct;
-              const existed = initialItems.some(
-                (it) =>
-                  it.itemCode.toUpperCase().trim() === mp.productCode.toUpperCase().trim() ||
-                  it.name.toLowerCase().trim() === mp.productName.toLowerCase().trim()
-              );
-              if (!existed) {
-                await InventorySyncService.ensureItemForProduct(prisma, companyId, {
-                  productId: mp.id,
-                  productCode: mp.productCode,
-                  productName: mp.productName,
-                  unit: mp.baseUnit
-                });
-                syncedNewItem = true;
-              }
-            } else if (ri.rawMaterial) {
-              const rm = ri.rawMaterial;
-              const existed = initialItems.some(
-                (it) =>
-                  it.itemCode.toUpperCase().trim() === rm.materialCode.toUpperCase().trim() ||
-                  it.name.toLowerCase().trim() === rm.name.toLowerCase().trim()
-              );
-              if (!existed) {
-                await InventorySyncService.ensureItemForRawMaterial(prisma, companyId, {
-                  rawMaterialId: rm.id,
-                  materialCode: rm.materialCode,
-                  name: rm.name,
-                  unit: rm.unit,
-                  standardCost: 0,
-                  category: rm.category
-                });
-                syncedNewItem = true;
-              }
-            }
-          }
         }
       }
     }
@@ -1050,17 +982,8 @@ export class PurchaseService {
     const itemById = new Map(items.map((it) => [it.id, it]));
     const findItemForProductLine = (soi: any) => {
       if (soi.itemId && itemById.has(soi.itemId)) return itemById.get(soi.itemId);
-      const code = (soi.productCodeSnapshot || soi.product?.productCode || '').toUpperCase().trim();
-      const name = (soi.productNameSnapshot || soi.product?.productName || '').toLowerCase().trim();
-      return items.find(
-        (it) =>
-          (code && it.itemCode.toUpperCase().trim() === code) ||
-          (name && it.name.toLowerCase().trim() === name)
-      );
-    };
-    const findItemForRawMaterial = (rm: any) => {
-      const code = (rm.materialCode || '').toUpperCase().trim();
-      const name = (rm.name || '').toLowerCase().trim();
+      const code = (soi.productCodeSnapshot || '').toUpperCase().trim();
+      const name = (soi.productNameSnapshot || '').toLowerCase().trim();
       return items.find(
         (it) =>
           (code && it.itemCode.toUpperCase().trim() === code) ||
@@ -1127,15 +1050,13 @@ export class PurchaseService {
         if (pendingOrderQty <= 0) continue;
 
         const finishedItem = findItemForProductLine(soi);
-        const prod = soi.productId ? productById.get(soi.productId) : undefined;
-        const prodName = soi.productNameSnapshot || prod?.productName || finishedItem?.name || 'Product';
-        const prodCode = soi.productCodeSnapshot || prod?.productCode || finishedItem?.itemCode || '';
-        const prodUnit = (prod?.baseUnit || finishedItem?.unit || soi.unit || 'KG').toUpperCase();
+        const prodName = soi.productNameSnapshot || finishedItem?.name || 'Product';
+        const prodCode = soi.productCodeSnapshot || finishedItem?.itemCode || '';
+        const prodUnit = (finishedItem?.unit || soi.unit || 'KG').toUpperCase();
         const pendingQty = computeBaseQuantity({
           quantity: pendingOrderQty,
           unit: soi.unit,
-          baseUnit: prodUnit,
-          variantPackWeight: soi.variant?.packWeight
+          baseUnit: prodUnit
         });
 
         const availReady = finishedItem ? remainingReadyStock.get(finishedItem.id) || 0 : 0;
@@ -1147,61 +1068,10 @@ export class PurchaseService {
         const shortfallQty = Math.max(0, Math.round((pendingQty - readyStockUsed) * 10000) / 10000);
         if (shortfallQty <= 0) continue;
 
-        const activeRecipe =
-          prod?.recipes?.find((r) => r.status === 'ACTIVE') ||
-          prod?.recipes?.find((r) => r.items && r.items.length > 0);
-        const hasRecipe = Boolean(activeRecipe && activeRecipe.items.length > 0);
+        const hasRecipe = false;
         const ingredientsNeeded: Array<any> = [];
 
-        if (hasRecipe && activeRecipe) {
-          const baseQty = Number(activeRecipe.baseQuantity) || 1;
-          const multiplier = shortfallQty / baseQty;
-
-          for (const ri of activeRecipe.items) {
-            const mp = ri.materialProduct;
-            const rm = ri.rawMaterial;
-            if (!mp && !rm) continue;
-
-            const matItem = mp
-              ? items.find(
-                  (it) =>
-                    it.itemCode.toUpperCase().trim() === mp.productCode.toUpperCase().trim() ||
-                    it.name.toLowerCase().trim() === mp.productName.toLowerCase().trim()
-                )
-              : findItemForRawMaterial(rm);
-
-            const matUnit = (matItem?.unit || mp?.baseUnit || rm?.unit || 'KG').toUpperCase();
-            const matName = mp?.productName || rm?.name || 'Material';
-            const matCode = mp?.productCode || rm?.materialCode || '';
-            const perBaseInStockUnit = normalizeQuantityUnit(ri.quantity, ri.unit, matUnit);
-            const requiredQty = Math.round(perBaseInStockUnit * multiplier * 10000) / 10000;
-            const currentStock = matItem ? physicalStockMap.get(matItem.id) || 0 : 0;
-
-            if (matItem) {
-              addDemand(matItem.id, requiredQty, {
-                orderId: order.id,
-                orderNumber: order.orderNumber,
-                customerName: order.customer?.name || 'Customer',
-                productName: prodName,
-                productShortfallQty: shortfallQty,
-                productUnit: prodUnit,
-                requiredQty
-              });
-            }
-
-            ingredientsNeeded.push({
-              materialProductId: mp?.id || null,
-              rawMaterialId: rm?.id || null,
-              materialType: ri.materialType || mp?.productType || 'RM',
-              itemId: matItem?.id || null,
-              name: matName,
-              code: matCode,
-              unit: matUnit,
-              requiredQty,
-              inStock: currentStock
-            });
-          }
-        } else if (finishedItem) {
+        if (finishedItem) {
           addDemand(finishedItem.id, shortfallQty, {
             orderId: order.id,
             orderNumber: order.orderNumber,
@@ -1220,12 +1090,12 @@ export class PurchaseService {
           deliveryDate: order.deliveryDate,
           status: order.status,
           customerName: order.customer?.name || 'Customer',
-          productId: soi.productId,
+          productId: soi.itemId,
           productName: prodName,
           productCode: prodCode,
           unit: prodUnit,
           orderUnit: soi.unit,
-          packLabel: soi.variant?.packLabel || null,
+          packLabel: null,
           orderedQty,
           dispatchedQty,
           pendingOrderQty,
@@ -1537,7 +1407,6 @@ export class PurchaseService {
 
       return {
         itemId: it.itemId || undefined,
-        productId: it.productId || undefined,
         productName: it.productName || it.name,
         productCode: it.productCode || it.itemCode,
         vendorProductCode: it.vendorProductCode,
@@ -1758,11 +1627,10 @@ export class PurchaseService {
 
         const batchNum = item.batchNumber || `BATCH-${Date.now().toString().slice(-6)}`;
 
-        // Resolve Inventory itemId if GRN item was linked via productId/productName
+        // Resolve Inventory itemId if GRN item was linked via productName
         let resolvedGrnItemId = item.itemId || undefined;
-        if (!resolvedGrnItemId && (item.productId || item.productName || item.itemName)) {
+        if (!resolvedGrnItemId && (item.productName || item.itemName)) {
           const synced = await InventorySyncService.ensureItemForProduct(tx, companyId, {
-            productId: item.productId,
             productCode: item.productCode,
             productName: item.productName || item.itemName,
             unit: item.unit || 'KG',
@@ -1777,7 +1645,6 @@ export class PurchaseService {
           data: {
             grnId: grn.id,
             itemId: resolvedGrnItemId,
-            productId: item.productId || undefined,
             productName: item.productName || item.itemName,
             poItemId: item.poItemId || undefined,
             receivedQuantity: receivedQty,
@@ -2001,7 +1868,6 @@ export class PurchaseService {
 
       return {
         itemId: it.itemId || undefined,
-        productId: it.productId || undefined,
         productName: it.productName || 'Returned Product',
         productCode: it.productCode || 'SKU',
         batchNumber: it.batchNumber,
@@ -2283,7 +2149,7 @@ export class PurchaseService {
               ...(supplierId ? { supplierId } : {}),
               ...(dateFilter.gte || dateFilter.lte ? { poDate: dateFilter } : {})
             },
-            ...(productId ? { OR: [{ itemId: productId }, { productId }] } : {})
+            ...(productId ? { itemId: productId } : {})
           },
           include: {
             item: true,

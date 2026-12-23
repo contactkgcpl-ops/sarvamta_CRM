@@ -10,7 +10,7 @@ export class CRMController {
 
   static async getLeads(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const result = await CRMService.getLeads(req.user!.companyId, req.query);
+      const result = await CRMService.getLeads(req.user!.companyId, req.query, req.user);
       return res.json({ success: true, data: result.leads, ...result });
     } catch (err) {
       next(err);
@@ -19,7 +19,7 @@ export class CRMController {
 
   static async getLeadMetrics(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const metrics = await CRMService.getLeadMetrics(req.user!.companyId);
+      const metrics = await CRMService.getLeadMetrics(req.user!.companyId, req.user);
       return res.json({ success: true, data: metrics });
     } catch (err) {
       next(err);
@@ -51,7 +51,7 @@ export class CRMController {
 
   static async getLeadById(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const lead = await CRMService.getLeadById(req.params.id, req.user!.companyId);
+      const lead = await CRMService.getLeadById(req.params.id, req.user!.companyId, req.user);
       return res.json({ success: true, data: lead });
     } catch (err) {
       next(err);
@@ -106,7 +106,8 @@ export class CRMController {
         req.user!.companyId,
         req.user!.id,
         userName,
-        req.body
+        req.body,
+        req.user
       );
 
       await logActivity({
@@ -132,7 +133,8 @@ export class CRMController {
         req.user!.companyId,
         req.user!.id,
         userName,
-        req.body
+        req.body,
+        req.user
       );
 
       await logActivity({
@@ -162,7 +164,8 @@ export class CRMController {
         req.user!.companyId,
         req.user!.id,
         userName,
-        req.body
+        req.body,
+        req.user
       );
 
       await logActivity({
@@ -192,39 +195,14 @@ export class CRMController {
         req.user!.companyId,
         req.user!.id,
         userName,
-        req.body.note
+        req.body.note,
+        req.user
       );
 
       return res.status(201).json({
         success: true,
         message: 'Note added to lead',
         data: note
-      });
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  static async getLeadProducts(req: AuthRequest, res: Response, next: NextFunction) {
-    try {
-      const products = await CRMService.getLeadProducts(req.params.id, req.user!.companyId);
-      return res.json({ success: true, data: products });
-    } catch (err) {
-      next(err);
-    }
-  }
-
-  static async setLeadProducts(req: AuthRequest, res: Response, next: NextFunction) {
-    try {
-      const products = await CRMService.setLeadProducts(
-        req.params.id,
-        req.user!.companyId,
-        req.body.productIds || []
-      );
-      return res.json({
-        success: true,
-        message: 'Lead products updated successfully',
-        data: products
       });
     } catch (err) {
       next(err);
@@ -239,7 +217,8 @@ export class CRMController {
         req.user!.companyId,
         req.user!.id,
         userName,
-        req.body
+        req.body,
+        req.user
       );
 
       await logActivity({
@@ -263,7 +242,7 @@ export class CRMController {
 
   static async exportLeadsExcel(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const buffer = await CRMService.exportLeadsToExcel(req.user!.companyId, req.query);
+      const buffer = await CRMService.exportLeadsToExcel(req.user!.companyId, req.query, req.user);
       res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       res.setHeader('Content-Disposition', 'attachment; filename="leads_export.xlsx"');
       return res.send(buffer);

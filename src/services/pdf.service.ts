@@ -13,12 +13,19 @@ export interface DocumentItem {
 }
 
 export interface DocumentPdfPayload {
-  docType: 'QUOTATION' | 'SALES_ORDER' | 'TAX_INVOICE' | 'PURCHASE_ORDER' | 'DELIVERY_CHALLAN';
+  docType: 'QUOTATION' | 'PROFORMA_INVOICE' | 'SALES_ORDER' | 'TAX_INVOICE' | 'PURCHASE_ORDER' | 'DELIVERY_CHALLAN';
   title: string;
   documentNumber: string;
   documentDate: string | Date;
+  validUntil?: string | Date;
   deliveryDate?: string | Date;
   paymentTerms?: string;
+  customerPoNumber?: string;
+  customerPoDate?: string | Date;
+  advancePercent?: number;
+  advanceAmount?: number;
+  paidAmount?: number;
+  bankDetails?: string;
   company: {
     name: string;
     address?: string;
@@ -96,19 +103,38 @@ export class PdfService {
           month: 'short',
           day: 'numeric'
         });
-        doc.text(`Date: ${formattedDate}`, 305, currentY + 28);
+        doc.text(`Date: ${formattedDate}`, 305, currentY + 26);
+        let metaY = currentY + 40;
+        if (payload.validUntil) {
+          const vDate = new Date(payload.validUntil).toLocaleDateString('en-IN', {
+            year: 'numeric',
+            month: 'short',
+            day: 'numeric'
+          });
+          doc.text(`Valid Until: ${vDate}`, 305, metaY);
+          metaY += 13;
+        }
         if (payload.deliveryDate) {
           const dDate = new Date(payload.deliveryDate).toLocaleDateString('en-IN', {
             year: 'numeric',
             month: 'short',
             day: 'numeric'
           });
-          doc.text(`Delivery Date: ${dDate}`, 305, currentY + 44);
+          doc.text(`Delivery Date: ${dDate}`, 305, metaY);
+          metaY += 13;
+        }
+        if (payload.customerPoNumber) {
+          const poStr = payload.customerPoDate
+            ? `${payload.customerPoNumber} (${new Date(payload.customerPoDate).toLocaleDateString('en-IN')})`
+            : payload.customerPoNumber;
+          doc.text(`Customer PO: ${poStr}`, 305, metaY);
+          metaY += 13;
         }
         if (payload.paymentTerms) {
-          doc.text(`Payment Terms: ${payload.paymentTerms}`, 305, currentY + 60);
+          doc.text(`Payment Terms: ${payload.paymentTerms.substring(0, 38)}`, 305, metaY);
+          metaY += 13;
         }
-        doc.text(`Status: OFFICIAL RECORD`, 305, currentY + 76);
+        doc.text(`Status: OFFICIAL RECORD`, 305, Math.min(metaY, currentY + 80));
 
         // 3. Table Header
         currentY = 230;
@@ -155,14 +181,22 @@ export class PdfService {
 
         // 6. Summary & Totals
         const summaryY = currentY;
-        // Notes & Terms on left
+        // Notes, Bank Details & Terms on left
         doc.fontSize(8.5).font('Helvetica-Bold').fillColor(primaryColor).text('Terms & Conditions:', 40, summaryY);
         doc.font('Helvetica').fillColor('#4b5563').fontSize(8);
         doc.text(payload.terms || '1. Goods once sold will not be taken back without prior approval.\n2. Payment terms as agreed upon.\n3. Subject to jurisdiction of local courts.', 40, summaryY + 14, { width: 270 });
 
+        if (payload.bankDetails) {
+          doc.fontSize(8.5).font('Helvetica-Bold').fillColor(primaryColor).text('Bank Details:', 40, summaryY + 66);
+          doc.font('Helvetica').fillColor('#4b5563').fontSize(7.5);
+          doc.text(payload.bankDetails, 40, summaryY + 79, { width: 270 });
+        }
+
         // Totals Box on right
+        const hasAdvance = payload.docType === 'PROFORMA_INVOICE' && Number(payload.advanceAmount || 0) > 0;
+        const boxHeight = hasAdvance ? 114 : 90;
         const totalsX = 330;
-        doc.rect(totalsX, summaryY, 225, 90).strokeColor(borderGray).lineWidth(1).stroke();
+        doc.rect(totalsX, summaryY, 225, boxHeight).strokeColor(borderGray).lineWidth(1).stroke();
         
         doc.fontSize(8.5).font('Helvetica').fillColor(darkText);
         doc.text('Sub Total:', totalsX + 15, summaryY + 10);
@@ -181,8 +215,15 @@ export class PdfService {
         doc.text('Grand Total (INR):', totalsX + 15, summaryY + 70);
         doc.text(Number(payload.grandTotal).toLocaleString('en-IN', { minimumFractionDigits: 2 }), totalsX + 110, summaryY + 70, { width: 95, align: 'right' });
 
+        if (hasAdvance) {
+          doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#047857');
+          const pctLabel = payload.advancePercent ? `Advance (${Number(payload.advancePercent)}%):` : 'Advance Payable:';
+          doc.text(pctLabel, totalsX + 15, summaryY + 97);
+          doc.text(Number(payload.advanceAmount).toLocaleString('en-IN', { minimumFractionDigits: 2 }), totalsX + 110, summaryY + 97, { width: 95, align: 'right' });
+        }
+
         // 7. Signature / Stamp Block
-        const sigY = summaryY + 120;
+        const sigY = summaryY + (hasAdvance ? 135 : 120);
         doc.fontSize(8.5).font('Helvetica').fillColor('#6b7280');
         doc.text('Prepared By: System Generated ERP', 40, sigY + 20);
         

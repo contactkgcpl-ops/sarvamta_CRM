@@ -36,6 +36,7 @@ export interface CreateOrderInput {
 
   // Lead link
   leadId?: string;
+  quotationId?: string;
 
   // Dates & Delivery
   orderDate?: string;

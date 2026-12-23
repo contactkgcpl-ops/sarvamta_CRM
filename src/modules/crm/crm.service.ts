@@ -1,29 +1,69 @@
 import { prisma } from '../../config/db';
+import { AuthenticatedUser } from '../../middleware/auth.middleware';
+import { getDescendantUserIds } from '../../services/hierarchy.service';
 import { generateDocumentNumber } from '../../services/documentSequence.service';
 import { OrderService } from '../orders/order.service';
 import ExcelJS from 'exceljs';
 
 export class CRMService {
   // ==========================================
-  // 1. LEADS METRICS & HELPERS
+  // 1. LEADS METRICS & VISIBILITY HELPERS
   // ==========================================
 
-  static async getLeadMetrics(companyId: string) {
-    const totalLeads = await prisma.lead.count({ where: { companyId } });
-    const newLeads = await prisma.lead.count({ where: { companyId, status: 'NEW' } });
+  private static async getLeadVisibilityFilter(companyId: string, actor?: AuthenticatedUser) {
+    if (!actor || actor.roles.includes('SUPER_ADMIN')) {
+      return null;
+    }
+    const descendants = await getDescendantUserIds(companyId, actor.id);
+    const visibleAssigneeIds = [actor.id, ...descendants];
+    return {
+      OR: [
+        { assignedToId: { in: visibleAssigneeIds } },
+        { assignedById: actor.id },
+        { createdById: actor.id }
+      ]
+    };
+  }
+
+  public static async assertLeadAccess(
+    lead: { companyId: string; assignedToId: string | null; assignedById?: string | null; createdById?: string | null },
+    actor?: AuthenticatedUser
+  ) {
+    if (!actor || actor.roles.includes('SUPER_ADMIN')) return;
+    if (lead.assignedToId === actor.id || lead.assignedById === actor.id || lead.createdById === actor.id) {
+      return;
+    }
+    const descendants = await getDescendantUserIds(lead.companyId, actor.id);
+    if (lead.assignedToId && descendants.includes(lead.assignedToId)) {
+      return;
+    }
+    const err: any = new Error('Access denied: you do not have permission to access this lead');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  static async getLeadMetrics(companyId: string, actor?: AuthenticatedUser) {
+    const visibilityFilter = await this.getLeadVisibilityFilter(companyId, actor);
+    const baseWhere: any = { companyId };
+    if (visibilityFilter) {
+      baseWhere.AND = [visibilityFilter];
+    }
+
+    const totalLeads = await prisma.lead.count({ where: baseWhere });
+    const newLeads = await prisma.lead.count({ where: { ...baseWhere, status: 'NEW' } });
     const ongoingLeads = await prisma.lead.count({
       where: {
-        companyId,
+        ...baseWhere,
         status: { in: ['CONTACTED', 'ONGOING', 'QUALIFIED', 'PROPOSAL_SENT', 'NEGOTIATION'] }
       }
     });
-    const convertedLeads = await prisma.lead.count({ where: { companyId, status: 'CONVERTED' } });
-    const lostLeads = await prisma.lead.count({ where: { companyId, status: 'LOST' } });
+    const convertedLeads = await prisma.lead.count({ where: { ...baseWhere, status: 'CONVERTED' } });
+    const lostLeads = await prisma.lead.count({ where: { ...baseWhere, status: 'LOST' } });
 
     // Follow-ups pending: leads that have at least one scheduled/pending follow-up
     const followUpPending = await prisma.lead.count({
       where: {
-        companyId,
+        ...baseWhere,
         followUps: {
           some: {
             status: { in: ['SCHEDULED', 'PENDING', 'RESCHEDULED'] }
@@ -98,29 +138,27 @@ export class CRMService {
   // 2. LEADS LISTING & CRUD
   // ==========================================
 
-  static async getLeads(
+  private static async buildLeadsWhere(
     companyId: string,
     query: {
-      page?: number | string;
-      limit?: number | string;
+      viewTab?: string;
       search?: string;
       status?: string;
       source?: string;
       assignedToId?: string;
       startDate?: string;
       endDate?: string;
-      sortBy?: string;
-      sortOrder?: 'asc' | 'desc';
-    }
+    },
+    actor?: AuthenticatedUser
   ) {
-    const page = Math.max(1, Number(query.page) || 1);
-    const limit = Math.max(1, Math.min(100, Number(query.limit) || 10));
-    const skip = (page - 1) * limit;
-
     const where: any = { companyId };
+    const visibilityFilter = await this.getLeadVisibilityFilter(companyId, actor);
+    if (visibilityFilter) {
+      where.AND = [visibilityFilter];
+    }
 
     // Separate Lead Views & Active Leads default logic
-    const viewTab = (query as any).viewTab;
+    const viewTab = query.viewTab;
     if (viewTab === 'converted') {
       where.status = 'CONVERTED';
     } else if (viewTab === 'lost') {
@@ -164,6 +202,32 @@ export class CRMService {
       ];
     }
 
+    return where;
+  }
+
+  static async getLeads(
+    companyId: string,
+    query: {
+      page?: number | string;
+      limit?: number | string;
+      viewTab?: string;
+      search?: string;
+      status?: string;
+      source?: string;
+      assignedToId?: string;
+      startDate?: string;
+      endDate?: string;
+      sortBy?: string;
+      sortOrder?: 'asc' | 'desc';
+    },
+    actor?: AuthenticatedUser
+  ) {
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.max(1, Math.min(100, Number(query.limit) || 10));
+    const skip = (page - 1) * limit;
+
+    const where = await this.buildLeadsWhere(companyId, query, actor);
+
     const sortBy = query.sortBy || 'createdAt';
     const sortOrder = query.sortOrder || 'desc';
 
@@ -176,6 +240,7 @@ export class CRMService {
         orderBy: { [sortBy]: sortOrder },
         include: {
           assignedTo: { select: { id: true, firstName: true, lastName: true, email: true } },
+          assignedBy: { select: { id: true, firstName: true, lastName: true, email: true } },
           createdBy: { select: { id: true, firstName: true, lastName: true } },
           convertedBy: { select: { id: true, firstName: true, lastName: true } },
           customer: { select: { id: true, customerCode: true, name: true } },
@@ -189,30 +254,10 @@ export class CRMService {
               createdAt: true
             }
           },
-          products: {
-            include: {
-              variant: true,
-              product: {
-                select: {
-                  id: true,
-                  productCode: true,
-                  productName: true,
-                  brand: true,
-                  category: true,
-                  baseUnit: true,
-                  sellingPrice: true,
-                  variants: {
-                    where: { isActive: true },
-                    orderBy: { packWeight: 'asc' }
-                  }
-                }
-              }
-            }
-          },
           _count: { select: { followUps: true, quotations: true } }
         }
       }),
-      this.getLeadMetrics(companyId)
+      this.getLeadMetrics(companyId, actor)
     ]);
 
     return {
@@ -227,7 +272,7 @@ export class CRMService {
     };
   }
 
-  static async getLeadById(id: string, companyId?: string) {
+  static async getLeadById(id: string, companyId?: string, actor?: AuthenticatedUser) {
     const where: any = { id };
     if (companyId) where.companyId = companyId;
 
@@ -235,6 +280,7 @@ export class CRMService {
       where,
       include: {
         assignedTo: { select: { id: true, firstName: true, lastName: true, email: true, phone: true } },
+        assignedBy: { select: { id: true, firstName: true, lastName: true, email: true } },
         createdBy: { select: { id: true, firstName: true, lastName: true } },
         customer: {
           select: {
@@ -266,35 +312,12 @@ export class CRMService {
         },
         quotations: {
           orderBy: { createdAt: 'desc' }
-        },
-        products: {
-          include: {
-            variant: true,
-            product: {
-              include: {
-                variants: {
-                  where: { isActive: true },
-                  orderBy: { packWeight: 'asc' }
-                },
-                recipes: {
-                  where: { status: 'ACTIVE' },
-                  take: 1,
-                  include: {
-                    items: {
-                      include: {
-                        rawMaterial: true
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
         }
       }
     });
 
     if (!lead) throw new Error('Lead not found');
+    await this.assertLeadAccess(lead, actor);
     return lead;
   }
 
@@ -345,52 +368,21 @@ export class CRMService {
         email: data.email?.trim() || null,
         alternatePhone: data.alternatePhone,
         source: data.source || 'WEBSITE',
-        interestedIn: data.interestedIn,
         requirementDetails: data.requirementDetails,
-        estimatedBudget: data.estimatedBudget ? Number(data.estimatedBudget) : (data.expectedOrderValue ? Number(data.expectedOrderValue) : 0),
-        expectedOrderValue: data.expectedOrderValue ? Number(data.expectedOrderValue) : 0,
-        expectedValue: data.expectedOrderValue ? Number(data.expectedOrderValue) : 0,
         expectedClosingDate: data.expectedClosingDate ? new Date(data.expectedClosingDate) : null,
         priority: data.priority || 'MEDIUM',
         status: 'NEW',
         assignedToId: data.assignedToId || userId,
+        assignedById: data.assignedById || userId,
         createdById: userId,
         notes: data.notes
       },
       include: {
         assignedTo: { select: { id: true, firstName: true, lastName: true } },
+        assignedBy: { select: { id: true, firstName: true, lastName: true } },
         createdBy: { select: { id: true, firstName: true, lastName: true } }
       }
     });
-
-    // Link products if provided (supporting variantId, unit, quantity, unitPrice, totalAmount)
-    if (data.products && Array.isArray(data.products) && data.products.length > 0) {
-      await prisma.leadProduct.createMany({
-        data: data.products.map((item: any) => {
-          const qty = Number(item.quantity) || 1;
-          const price = Number(item.unitPrice) || 0;
-          return {
-            leadId: lead.id,
-            productId: item.productId || item.id,
-            variantId: item.variantId || null,
-            unit: (item.unit || 'KG').toUpperCase(),
-            quantity: qty,
-            unitPrice: price,
-            totalAmount: Number((qty * price).toFixed(2))
-          };
-        })
-      });
-    } else if (data.productIds && Array.isArray(data.productIds) && data.productIds.length > 0) {
-      await prisma.leadProduct.createMany({
-        data: data.productIds.map((pId: string) => ({
-          leadId: lead.id,
-          productId: pId,
-          quantity: 1,
-          unitPrice: 0,
-          totalAmount: 0
-        }))
-      });
-    }
 
     // Create Initial Activity
     await prisma.leadActivity.create({
@@ -412,13 +404,23 @@ export class CRMService {
     companyId: string,
     userId: string,
     userName: string,
-    data: any
+    data: any,
+    actor?: AuthenticatedUser
   ) {
     const existing = await prisma.lead.findUnique({
       where: { id },
       include: { assignedTo: true }
     });
     if (!existing || existing.companyId !== companyId) throw new Error('Lead not found');
+    await this.assertLeadAccess(existing, actor);
+
+    const assigneeChanged = data.assignedToId !== undefined && data.assignedToId !== existing.assignedToId;
+    const nextAssignedById =
+      data.assignedById !== undefined
+        ? (data.assignedById || userId)
+        : assigneeChanged
+        ? userId
+        : (existing.assignedById || existing.createdById || userId);
 
     const updated = await prisma.lead.update({
       where: { id },
@@ -439,52 +441,19 @@ export class CRMService {
         email: data.email !== undefined ? (data.email ? data.email.trim() : null) : existing.email,
         alternatePhone: data.alternatePhone !== undefined ? data.alternatePhone : existing.alternatePhone,
         source: data.source || existing.source,
-        interestedIn: data.interestedIn !== undefined ? data.interestedIn : existing.interestedIn,
         requirementDetails: data.requirementDetails !== undefined ? data.requirementDetails : existing.requirementDetails,
-        estimatedBudget: data.estimatedBudget !== undefined ? Number(data.estimatedBudget) : existing.estimatedBudget,
-        expectedOrderValue: data.expectedOrderValue !== undefined ? Number(data.expectedOrderValue) : existing.expectedOrderValue,
-        expectedValue: data.expectedOrderValue !== undefined ? Number(data.expectedOrderValue) : existing.expectedValue,
         expectedClosingDate: data.expectedClosingDate ? new Date(data.expectedClosingDate) : existing.expectedClosingDate,
         priority: data.priority || existing.priority,
         assignedToId: data.assignedToId !== undefined ? data.assignedToId : existing.assignedToId,
+        assignedById: nextAssignedById,
         notes: data.notes !== undefined ? data.notes : existing.notes
       },
       include: {
-        assignedTo: { select: { id: true, firstName: true, lastName: true } }
+        assignedTo: { select: { id: true, firstName: true, lastName: true } },
+        assignedBy: { select: { id: true, firstName: true, lastName: true } },
+        createdBy: { select: { id: true, firstName: true, lastName: true } }
       }
     });
-
-    // Update products if provided (prefer structured products with variantId/unit/qty/price)
-    if (data.products && Array.isArray(data.products)) {
-      await prisma.leadProduct.deleteMany({ where: { leadId: id } });
-      if (data.products.length > 0) {
-        await prisma.leadProduct.createMany({
-          data: data.products.map((item: any) => {
-            const qty = Number(item.quantity) || 1;
-            const price = Number(item.unitPrice) || 0;
-            return {
-              leadId: id,
-              productId: item.productId || item.id,
-              variantId: item.variantId || null,
-              unit: (item.unit || 'KG').toUpperCase(),
-              quantity: qty,
-              unitPrice: price,
-              totalAmount: Number((qty * price).toFixed(2))
-            };
-          })
-        });
-      }
-    } else if (data.productIds && Array.isArray(data.productIds)) {
-      await prisma.leadProduct.deleteMany({ where: { leadId: id } });
-      if (data.productIds.length > 0) {
-        await prisma.leadProduct.createMany({
-          data: data.productIds.map((pId: string) => ({
-            leadId: id,
-            productId: pId
-          }))
-        });
-      }
-    }
 
     // Check if assignee changed
     if (data.assignedToId && data.assignedToId !== existing.assignedToId) {
@@ -519,10 +488,12 @@ export class CRMService {
     companyId: string,
     userId: string,
     userName: string,
-    payload: { status: string; lostReason?: string; lostRemarks?: string }
+    payload: { status: string; lostReason?: string; lostRemarks?: string },
+    actor?: AuthenticatedUser
   ) {
     const existing = await prisma.lead.findUnique({ where: { id } });
     if (!existing || existing.companyId !== companyId) throw new Error('Lead not found');
+    await this.assertLeadAccess(existing, actor);
 
     if (payload.status === 'CONVERTED') {
       throw new Error(
@@ -570,10 +541,12 @@ export class CRMService {
     companyId: string,
     userId: string,
     userName: string,
-    payload: { remarks?: string; newStatus?: string }
+    payload: { remarks?: string; newStatus?: string },
+    actor?: AuthenticatedUser
   ) {
     const existing = await prisma.lead.findUnique({ where: { id } });
     if (!existing || existing.companyId !== companyId) throw new Error('Lead not found');
+    await this.assertLeadAccess(existing, actor);
 
     if (existing.status !== 'LOST') {
       throw new Error('Only Lost leads can be reopened.');
@@ -610,12 +583,14 @@ export class CRMService {
     companyId: string,
     userId: string,
     userName: string,
-    note: string
+    note: string,
+    actor?: AuthenticatedUser
   ) {
     if (!note?.trim()) throw new Error('Note text is required');
 
     const existing = await prisma.lead.findUnique({ where: { id } });
     if (!existing || existing.companyId !== companyId) throw new Error('Lead not found');
+    await this.assertLeadAccess(existing, actor);
 
     // Create Activity
     const activity = await prisma.leadActivity.create({
@@ -629,68 +604,6 @@ export class CRMService {
     });
 
     return activity;
-  }
-
-  static async getLeadProducts(leadId: string, companyId?: string) {
-    const lead = await prisma.lead.findUnique({
-      where: { id: leadId },
-      include: {
-        products: {
-          include: {
-            variant: true,
-            product: {
-              include: {
-                variants: {
-                  where: { isActive: true },
-                  orderBy: { packWeight: 'asc' }
-                },
-                recipes: {
-                  where: { status: 'ACTIVE' },
-                  take: 1,
-                  include: {
-                    items: {
-                      include: {
-                        rawMaterial: true
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    });
-
-    if (!lead || (companyId && lead.companyId !== companyId)) {
-      throw new Error('Lead not found');
-    }
-
-    return lead.products.map((lp) => lp.product);
-  }
-
-  static async setLeadProducts(leadId: string, companyId: string, productIds: string[]) {
-    const lead = await prisma.lead.findUnique({
-      where: { id: leadId },
-      select: { companyId: true }
-    });
-
-    if (!lead || lead.companyId !== companyId) {
-      throw new Error('Lead not found');
-    }
-
-    await prisma.leadProduct.deleteMany({ where: { leadId } });
-
-    if (productIds && productIds.length > 0) {
-      await prisma.leadProduct.createMany({
-        data: productIds.map((pId) => ({ leadId, productId: pId }))
-      });
-    }
-
-    return prisma.leadProduct.findMany({
-      where: { leadId },
-      include: { product: true }
-    });
   }
 
   // ==========================================
@@ -718,20 +631,21 @@ export class CRMService {
       otherCharges?: number;
       freightCharges?: number;
       packagingCharges?: number;
-    }
+    },
+    actor?: AuthenticatedUser
   ) {
     const lead = await prisma.lead.findUnique({
       where: { id: leadId },
       include: {
         customer: true,
-        order: true,
-        products: { include: { product: true, variant: true } }
+        order: true
       }
     });
 
     if (!lead || lead.companyId !== companyId) {
       throw new Error('Lead not found');
     }
+    await this.assertLeadAccess(lead, actor);
 
     // Check if already converted
     if (lead.status === 'CONVERTED' || lead.orderId) {
@@ -750,39 +664,44 @@ export class CRMService {
       throw new Error('Cannot convert a Lost lead. Please reopen the lead first.');
     }
 
-    // Prepare items from lead products if not explicitly passed
+    // Prepare fallback line item if items are not explicitly passed
     let items = data.items;
     if (!items || items.length === 0) {
-      if (lead.products && lead.products.length > 0) {
-        items = lead.products.map((lp) => ({
-          productId: lp.productId,
-          variantId: lp.variantId || undefined,
-          productCodeSnapshot: lp.product.productCode,
-          productNameSnapshot: lp.variant ? `${lp.product.productName} - ${lp.variant.packLabel}` : lp.product.productName,
-          quantity: Number(lp.quantity || 1),
-          unit: lp.unit || lp.variant?.packUnit || lp.product.baseUnit || 'KG',
-          unitRate: Number(lp.unitPrice || lp.variant?.sellingPrice || lp.product.sellingPrice || 0),
-          discountPercent: 0,
+      const val = Number(data.actualOrderValue || 0);
+      items = [
+        {
+          productNameSnapshot: lead.requirementDetails || 'Order from Lead',
+          quantity: 1,
+          unit: 'LOT',
+          unitRate: val,
           taxRate: 18
-        }));
-      } else {
-        const val = Number(data.actualOrderValue || lead.expectedOrderValue || 0);
-        items = [
-          {
-            productNameSnapshot: lead.interestedIn || 'General Products',
-            quantity: 1,
-            unit: 'LOT',
-            unitRate: val,
-            taxRate: 18
-          }
-        ];
-      }
+        }
+      ];
     }
+
+    const linkedPi = await prisma.proformaInvoice.findFirst({
+      where: { companyId, leadId: lead.id, status: { notIn: ['CANCELLED'] } },
+      orderBy: [{ paidAmount: 'desc' }, { createdAt: 'desc' }]
+    });
+
+    const carriedAdvanceAmount =
+      data.advanceAmount !== undefined
+        ? Number(data.advanceAmount)
+        : linkedPi
+        ? Number(linkedPi.paidAmount || 0)
+        : undefined;
+    const carriedAdvancePercentage =
+      data.advancePercentage !== undefined
+        ? Number(data.advancePercentage)
+        : linkedPi
+        ? Number(linkedPi.advancePercent || 0)
+        : undefined;
 
     const order = await OrderService.createOrder(
       companyId,
       {
         leadId: lead.id,
+        quotationId: linkedPi?.quotationId || undefined,
         customerId: lead.customerId || undefined,
         customerName: lead.companyName || lead.leadName,
         contactPerson: lead.contactPerson || lead.leadName,
@@ -803,12 +722,17 @@ export class CRMService {
         freightCharges: data.freightCharges,
         packagingCharges: data.packagingCharges,
         otherCharges: data.otherCharges,
-        advancePercentage: data.advancePercentage,
-        advanceAmount: data.advanceAmount
+        advancePercentage: carriedAdvancePercentage,
+        advanceAmount: carriedAdvanceAmount
       },
       userId,
       userName
     );
+
+    await prisma.proformaInvoice.updateMany({
+      where: { companyId, leadId: lead.id, salesOrderId: null },
+      data: { status: 'CONVERTED', salesOrderId: order.id }
+    });
 
     const updatedLead = await prisma.lead.findUnique({
       where: { id: leadId },
@@ -1316,17 +1240,18 @@ export class CRMService {
   // 5. EXPORT TO EXCEL
   // ==========================================
 
-  static async exportLeadsToExcel(companyId: string, query: any) {
-    const where: any = { companyId };
-    if (query.status && query.status !== 'ALL') where.status = query.status;
-    if (query.source && query.source !== 'ALL') where.source = query.source;
-    if (query.assignedToId && query.assignedToId !== 'ALL') where.assignedToId = query.assignedToId;
+  static async exportLeadsToExcel(companyId: string, query: any, actor?: AuthenticatedUser) {
+    const where = await this.buildLeadsWhere(companyId, query, actor);
+    const sortBy = query.sortBy || 'createdAt';
+    const sortOrder = query.sortOrder === 'asc' ? 'asc' : 'desc';
 
     const leads = await prisma.lead.findMany({
       where,
-      orderBy: { createdAt: 'desc' },
+      orderBy: { [sortBy]: sortOrder },
       include: {
         assignedTo: { select: { firstName: true, lastName: true } },
+        assignedBy: { select: { firstName: true, lastName: true } },
+        createdBy: { select: { firstName: true, lastName: true } },
         customer: { select: { customerCode: true } }
       }
     });
@@ -1343,10 +1268,9 @@ export class CRMService {
       { header: 'City', key: 'city', width: 15 },
       { header: 'State', key: 'state', width: 15 },
       { header: 'Lead Source', key: 'source', width: 15 },
-      { header: 'Interested In', key: 'interestedIn', width: 20 },
       { header: 'Status', key: 'status', width: 15 },
       { header: 'Priority', key: 'priority', width: 12 },
-      { header: 'Expected Order Value', key: 'expectedOrderValue', width: 20 },
+      { header: 'Assigned By', key: 'assignedBy', width: 20 },
       { header: 'Assigned To', key: 'assignedTo', width: 20 },
       { header: 'Next Follow-up Date', key: 'nextFollowUpAt', width: 20 },
       { header: 'Created Date', key: 'createdAt', width: 18 }
@@ -1371,10 +1295,13 @@ export class CRMService {
         city: l.city || '-',
         state: l.state || '-',
         source: l.source,
-        interestedIn: l.interestedIn || '-',
         status: l.status,
         priority: l.priority,
-        expectedOrderValue: Number(l.expectedOrderValue || 0),
+        assignedBy: l.assignedBy
+          ? `${l.assignedBy.firstName} ${l.assignedBy.lastName}`
+          : l.createdBy
+          ? `${l.createdBy.firstName} ${l.createdBy.lastName}`
+          : '-',
         assignedTo: l.assignedTo ? `${l.assignedTo.firstName} ${l.assignedTo.lastName}` : 'Unassigned',
         nextFollowUpAt: l.nextFollowUpAt ? new Date(l.nextFollowUpAt).toLocaleDateString('en-IN') : '-',
         createdAt: new Date(l.createdAt).toLocaleDateString('en-IN')
@@ -1495,10 +1422,14 @@ export class CRMService {
       subTotal += lineTotal;
       totalTax += lineTax;
       return {
-        itemId: i.itemId,
+        itemId: i.itemId || null,
+        productName: i.productName || i.description || 'Quoted Item',
+        productCode: i.productCode || null,
+        description: i.description || null,
         quantity: qty,
-        unit: i.unit || 'PCS',
+        unit: i.unit || 'KG',
         unitRate: rate,
+        taxableAmount: lineTotal,
         taxRate,
         taxAmount: lineTax,
         totalAmount: lineTotal + lineTax

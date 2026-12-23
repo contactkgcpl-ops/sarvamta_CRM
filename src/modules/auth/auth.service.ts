@@ -10,7 +10,81 @@ import {
   validateParentUserAssignment
 } from '../../services/hierarchy.service';
 
+const DEFAULT_PERMISSION_MODULES = [
+  'DASHBOARD',
+  'CRM',
+  'SALES',
+  'PURCHASE',
+  'INVENTORY',
+  'PRODUCTION',
+  'ORDERS',
+  'DISPATCH',
+  'FINANCE',
+  'HR',
+  'REPORTS',
+  'SETTINGS'
+] as const;
+
+const DEFAULT_PERMISSION_ACTIONS = [
+  'VIEW',
+  'CREATE',
+  'EDIT',
+  'DELETE',
+  'APPROVE',
+  'EXPORT',
+  'PRINT'
+] as const;
+
+function createHttpError(message: string, statusCode: number, field?: string) {
+  const err: any = new Error(message);
+  err.statusCode = statusCode;
+  err.errors = [field ? { field, message } : { message }];
+  return err;
+}
+
 export class AuthService {
+  /**
+   * Ensures all standard RBAC permissions exist in the database (idempotent).
+   */
+  static async ensureDefaultPermissions(client: any = prisma) {
+    const existing = await client.permission.findMany({
+      select: { id: true, module: true, action: true }
+    });
+    const existingKeys = new Set(existing.map((p: any) => `${p.module}:${p.action}`));
+
+    for (const mod of DEFAULT_PERMISSION_MODULES) {
+      for (const action of DEFAULT_PERMISSION_ACTIONS) {
+        const key = `${mod}:${action}`;
+        if (!existingKeys.has(key)) {
+          await client.permission.upsert({
+            where: { module_action: { module: mod, action } },
+            update: {},
+            create: {
+              module: mod,
+              action,
+              description: `Can ${action.toLowerCase()} in ${mod.toLowerCase()}`
+            }
+          });
+        }
+      }
+    }
+
+    return client.permission.findMany({
+      orderBy: [{ module: 'asc' }, { action: 'asc' }]
+    });
+  }
+
+  private static async validatePermissionIds(permissionIds: string[]) {
+    if (permissionIds.length === 0) return;
+    await this.ensureDefaultPermissions();
+    const found = await prisma.permission.findMany({
+      where: { id: { in: permissionIds } },
+      select: { id: true }
+    });
+    if (found.length !== new Set(permissionIds).size) {
+      throw createHttpError('One or more selected permissions do not exist.', 400, 'permissionIds');
+    }
+  }
   static validatePasswordStrength(password: string) {
     if (!password || password.length < 8) {
       const err: any = new Error('Password must be at least 8 characters long.');
@@ -218,6 +292,8 @@ export class AuthService {
         }
       }
 
+      const allPerms = await this.ensureDefaultPermissions(tx);
+
       // Ensure SUPER_ADMIN role exists
       let superAdminRole = await tx.role.findFirst({
         where: { companyId: company.id, code: 'SUPER_ADMIN' }
@@ -229,7 +305,10 @@ export class AuthService {
             name: 'Super Administrator',
             code: 'SUPER_ADMIN',
             description: 'Master Administrator with full system control',
-            isSystem: true
+            isSystem: true,
+            rolePermissions: {
+              create: allPerms.map((p: any) => ({ permissionId: p.id }))
+            }
           }
         });
       }
@@ -374,6 +453,9 @@ export class AuthService {
 
   static async refresh(refreshToken: string) {
     try {
+      if (!refreshToken) {
+        throw createHttpError('Refresh token is required.', 401);
+      }
       const decoded = jwt.verify(refreshToken, env.JWT_REFRESH_SECRET) as { userId: string };
 
       const user = await prisma.user.findUnique({
@@ -381,17 +463,28 @@ export class AuthService {
       });
 
       if (!user || user.refreshToken !== refreshToken || !user.isActive) {
-        throw new Error('Invalid refresh token');
+        throw createHttpError('Invalid refresh token', 401);
       }
 
-      const payload = { userId: user.id, companyId: user.companyId };
+      const activeSession = await prisma.userSessionLog.findFirst({
+        where: { userId: user.id, isActive: true },
+        orderBy: { loginAt: 'desc' },
+        select: { id: true }
+      });
+
+      const payload: Record<string, any> = { userId: user.id, companyId: user.companyId };
+      if (activeSession?.id) {
+        payload.sessionId = activeSession.id;
+      }
+
       const newAccessToken = jwt.sign(payload, env.JWT_SECRET, {
         expiresIn: env.JWT_EXPIRES_IN as any
       });
 
       return { accessToken: newAccessToken };
-    } catch (err) {
-      throw new Error('Invalid or expired refresh token');
+    } catch (err: any) {
+      if (err?.statusCode) throw err;
+      throw createHttpError('Invalid or expired refresh token', 401);
     }
   }
 
@@ -430,7 +523,7 @@ export class AuthService {
       }
     });
 
-    if (!user) throw new Error('User not found');
+    if (!user) throw createHttpError('User not found', 404);
 
     const roles: string[] = [];
     const permissions = new Set<string>();
@@ -475,7 +568,7 @@ export class AuthService {
 
   static async changePassword(userId: string, currentPass: string, newPass: string) {
     const user = await prisma.user.findUnique({ where: { id: userId } });
-    if (!user) throw new Error('User not found');
+    if (!user) throw createHttpError('User not found', 404);
 
     const isMatch = await bcrypt.compare(currentPass, user.passwordHash);
     if (!isMatch) {
@@ -500,16 +593,18 @@ export class AuthService {
     roleIds: string[] | undefined,
     actorRoles: string[]
   ) {
-    if (actorRoles.includes('SUPER_ADMIN') || !roleIds || roleIds.length === 0) {
+    if (!roleIds || roleIds.length === 0) {
       return;
     }
+    const uniqueRoleIds = Array.from(new Set(roleIds.filter(Boolean)));
     const assignedRoles = await prisma.role.findMany({
-      where: { id: { in: roleIds }, companyId }
+      where: { id: { in: uniqueRoleIds }, companyId }
     });
-    if (assignedRoles.some((r) => r.code === 'SUPER_ADMIN')) {
-      const err: any = new Error('Security Violation: Only Super Admin can assign the Super Administrator role.');
-      err.statusCode = 403;
-      throw err;
+    if (assignedRoles.length !== uniqueRoleIds.length) {
+      throw createHttpError('One or more selected roles do not belong to this company.', 400, 'roleIds');
+    }
+    if (!actorRoles.includes('SUPER_ADMIN') && assignedRoles.some((r) => r.code === 'SUPER_ADMIN')) {
+      throw createHttpError('Security Violation: Only Super Admin can assign the Super Administrator role.', 403, 'roleIds');
     }
   }
 
@@ -566,7 +661,7 @@ export class AuthService {
       where: { email: data.email.toLowerCase().trim() }
     });
     if (existing) {
-      throw new Error('A user with this email address already exists.');
+      throw createHttpError('A user with this email address already exists.', 409, 'email');
     }
 
     await this.ensureRoleAssignmentAllowed(companyId, data.roleIds, actorRoles);
@@ -616,13 +711,11 @@ export class AuthService {
       where: { id: userId, companyId },
       include: { userRoles: { include: { role: true } } }
     });
-    if (!user) throw new Error('User not found in this company.');
+    if (!user) throw createHttpError('User not found in this company.', 404);
 
     const targetIsSuperAdmin = user.userRoles.some((ur) => ur.role.code === 'SUPER_ADMIN');
     if (targetIsSuperAdmin && !actorRoles.includes('SUPER_ADMIN')) {
-      const err: any = new Error('Security Violation: Only Super Admin can modify a Super Administrator account.');
-      err.statusCode = 403;
-      throw err;
+      throw createHttpError('Security Violation: Only Super Admin can modify a Super Administrator account.', 403);
     }
 
     if (Array.isArray(data.roleIds)) {
@@ -638,7 +731,7 @@ export class AuthService {
       const emailExists = await prisma.user.findUnique({
         where: { email: data.email.toLowerCase() }
       });
-      if (emailExists) throw new Error('Email address is already in use by another user.');
+      if (emailExists) throw createHttpError('Email address is already in use by another user.', 409, 'email');
     }
 
     const updated = await prisma.user.update({
@@ -690,13 +783,11 @@ export class AuthService {
       where: { id: userId, companyId },
       include: { userRoles: { include: { role: true } } }
     });
-    if (!user) throw new Error('User not found in this company.');
+    if (!user) throw createHttpError('User not found in this company.', 404);
 
     const targetIsSuperAdmin = user.userRoles.some((ur) => ur.role.code === 'SUPER_ADMIN');
     if (targetIsSuperAdmin && !actorRoles.includes('SUPER_ADMIN')) {
-      const err: any = new Error('Security Violation: Only Super Admin can modify roles of a Super Administrator.');
-      err.statusCode = 403;
-      throw err;
+      throw createHttpError('Security Violation: Only Super Admin can modify roles of a Super Administrator.', 403);
     }
 
     await this.ensureRoleAssignmentAllowed(companyId, roleIds, actorRoles);
@@ -721,7 +812,7 @@ export class AuthService {
 
   static async assignParentUser(companyId: string, userId: string, parentUserId: string | null) {
     const user = await prisma.user.findFirst({ where: { id: userId, companyId } });
-    if (!user) throw new Error('User not found in this company.');
+    if (!user) throw createHttpError('User not found in this company.', 404);
 
     const validatedParentId = await validateParentUserAssignment(companyId, userId, parentUserId);
 
@@ -788,20 +879,18 @@ export class AuthService {
 
   static async toggleUserStatus(companyId: string, targetUserId: string, currentUserId: string, actorRoles: string[] = []) {
     if (targetUserId === currentUserId) {
-      throw new Error('Security Violation: You cannot deactivate your own account.');
+      throw createHttpError('Security Violation: You cannot deactivate your own account.', 400);
     }
 
     const user = await prisma.user.findFirst({
       where: { id: targetUserId, companyId },
       include: { userRoles: { include: { role: true } } }
     });
-    if (!user) throw new Error('User not found.');
+    if (!user) throw createHttpError('User not found.', 404);
 
     const targetIsSuperAdmin = user.userRoles.some((ur) => ur.role.code === 'SUPER_ADMIN');
     if (targetIsSuperAdmin && !actorRoles.includes('SUPER_ADMIN')) {
-      const err: any = new Error('Security Violation: Only Super Admin can change status of a Super Administrator.');
-      err.statusCode = 403;
-      throw err;
+      throw createHttpError('Security Violation: Only Super Admin can change status of a Super Administrator.', 403);
     }
 
     const newStatus = !user.isActive;
@@ -813,6 +902,10 @@ export class AuthService {
       }
     });
 
+    if (!newStatus) {
+      await SessionService.closeAllUserSessions(targetUserId, 'FORCED');
+    }
+
     return { id: updated.id, isActive: updated.isActive };
   }
 
@@ -823,13 +916,11 @@ export class AuthService {
       where: { id: targetUserId, companyId },
       include: { userRoles: { include: { role: true } } }
     });
-    if (!user) throw new Error('User not found.');
+    if (!user) throw createHttpError('User not found.', 404);
 
     const targetIsSuperAdmin = user.userRoles.some((ur) => ur.role.code === 'SUPER_ADMIN');
     if (targetIsSuperAdmin && !actorRoles.includes('SUPER_ADMIN')) {
-      const err: any = new Error('Security Violation: Only Super Admin can reset a Super Administrator password.');
-      err.statusCode = 403;
-      throw err;
+      throw createHttpError('Security Violation: Only Super Admin can reset a Super Administrator password.', 403);
     }
 
     const passwordHash = await bcrypt.hash(newPass.trim(), 12);
@@ -841,26 +932,28 @@ export class AuthService {
       }
     });
 
+    await SessionService.closeAllUserSessions(targetUserId, 'FORCED');
+
     return true;
   }
 
   static async deleteUser(companyId: string, targetUserId: string, currentUserId: string, actorRoles: string[] = []) {
     if (targetUserId === currentUserId) {
-      throw new Error('Security Violation: You cannot delete your own account.');
+      throw createHttpError('Security Violation: You cannot delete your own account.', 400);
     }
 
     const user = await prisma.user.findFirst({
       where: { id: targetUserId, companyId },
       include: { userRoles: { include: { role: true } } }
     });
-    if (!user) throw new Error('User not found.');
+    if (!user) throw createHttpError('User not found.', 404);
 
     const targetIsSuperAdmin = user.userRoles.some((ur) => ur.role.code === 'SUPER_ADMIN');
     if (targetIsSuperAdmin && !actorRoles.includes('SUPER_ADMIN')) {
-      const err: any = new Error('Security Violation: Only Super Admin can delete a Super Administrator.');
-      err.statusCode = 403;
-      throw err;
+      throw createHttpError('Security Violation: Only Super Admin can delete a Super Administrator.', 403);
     }
+
+    await SessionService.closeAllUserSessions(targetUserId, 'FORCED');
 
     try {
       await prisma.userRole.deleteMany({ where: { userId: targetUserId } });
@@ -905,9 +998,7 @@ export class AuthService {
   }
 
   static async getAllPermissions() {
-    const perms = await prisma.permission.findMany({
-      orderBy: [{ module: 'asc' }, { action: 'asc' }]
-    });
+    const perms = await this.ensureDefaultPermissions();
 
     // Group by module
     const grouped: Record<string, typeof perms> = {};
@@ -924,13 +1015,20 @@ export class AuthService {
     description?: string;
     permissionIds?: string[];
   }) {
+    if (!data.name?.trim() || !data.code?.trim()) {
+      throw createHttpError('Role name and code are required.', 400);
+    }
+
     const cleanCode = data.code.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_');
     const existing = await prisma.role.findFirst({
       where: { companyId, code: cleanCode }
     });
     if (existing) {
-      throw new Error(`A role with code "${cleanCode}" already exists.`);
+      throw createHttpError(`A role with code "${cleanCode}" already exists.`, 409, 'code');
     }
+
+    const permissionIds = Array.isArray(data.permissionIds) ? Array.from(new Set(data.permissionIds)) : [];
+    await this.validatePermissionIds(permissionIds);
 
     const role = await prisma.role.create({
       data: {
@@ -940,7 +1038,7 @@ export class AuthService {
         description: data.description?.trim() || null,
         isSystem: false,
         rolePermissions: {
-          create: (data.permissionIds || []).map(pId => ({
+          create: permissionIds.map(pId => ({
             permissionId: pId
           }))
         }
@@ -959,9 +1057,16 @@ export class AuthService {
     permissionIds?: string[];
   }) {
     const role = await prisma.role.findFirst({ where: { id: roleId, companyId } });
-    if (!role) throw new Error('Role not found.');
+    if (!role) throw createHttpError('Role not found.', 404);
+
+    if (role.code === 'SUPER_ADMIN') {
+      throw createHttpError('Protected: Super Administrator role always retains full system access and cannot be restricted.', 403);
+    }
 
     if (!role.isSystem) {
+      if (data.name !== undefined && !data.name.trim()) {
+        throw createHttpError('Role name cannot be empty.', 400, 'name');
+      }
       await prisma.role.update({
         where: { id: roleId },
         data: {
@@ -972,10 +1077,13 @@ export class AuthService {
     }
 
     if (Array.isArray(data.permissionIds)) {
+      const uniquePermIds = Array.from(new Set(data.permissionIds));
+      await this.validatePermissionIds(uniquePermIds);
+
       await prisma.rolePermission.deleteMany({ where: { roleId } });
-      if (data.permissionIds.length > 0) {
+      if (uniquePermIds.length > 0) {
         await prisma.rolePermission.createMany({
-          data: data.permissionIds.map((pId) => ({
+          data: uniquePermIds.map((pId) => ({
             roleId,
             permissionId: pId
           }))
@@ -1004,10 +1112,10 @@ export class AuthService {
       where: { id: roleId, companyId },
       include: { userRoles: true }
     });
-    if (!role) throw new Error('Role not found.');
-    if (role.isSystem) throw new Error('Protected: System default roles cannot be deleted.');
+    if (!role) throw createHttpError('Role not found.', 404);
+    if (role.isSystem) throw createHttpError('Protected: System default roles cannot be deleted.', 403);
     if (role.userRoles.length > 0) {
-      throw new Error(`Cannot delete role: It is currently assigned to ${role.userRoles.length} user(s). Reassign them first.`);
+      throw createHttpError(`Cannot delete role: It is currently assigned to ${role.userRoles.length} user(s). Reassign them first.`, 400);
     }
 
     await prisma.rolePermission.deleteMany({ where: { roleId } });

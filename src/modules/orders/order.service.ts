@@ -127,7 +127,7 @@ export class OrderService {
     if (query.productId && query.productId !== 'ALL') {
       where.items = {
         some: {
-          productId: query.productId
+          itemId: query.productId
         }
       };
     }
@@ -206,13 +206,12 @@ export class OrderService {
           },
           items: {
             include: {
-              product: {
+              item: {
                 select: {
                   id: true,
-                  productCode: true,
-                  productName: true,
-                  category: true,
-                  baseUnit: true,
+                  itemCode: true,
+                  name: true,
+                  unit: true,
                   sellingPrice: true
                 }
               }
@@ -322,23 +321,7 @@ export class OrderService {
         },
         items: {
           include: {
-            item: {
-              select: {
-                id: true,
-                itemCode: true,
-                name: true,
-                unit: true
-              }
-            },
-            product: {
-              include: {
-                recipes: {
-                  where: { status: 'ACTIVE' },
-                  take: 1
-                }
-              }
-            },
-            variant: true
+            item: true
           }
         },
         activities: {
@@ -370,13 +353,12 @@ export class OrderService {
     const itemMapByLineId = new Map<string, string>();
     for (const it of order.items) {
       let itemId = it.itemId;
-      if (!itemId && (it.productId || it.productNameSnapshot || it.productCodeSnapshot)) {
+      if (!itemId && (it.productNameSnapshot || it.productCodeSnapshot)) {
         const synced = await InventorySyncService.ensureItemForProduct(prisma, order.companyId, {
-          productId: it.productId,
-          productCode: it.product?.productCode || it.productCodeSnapshot,
-          productName: it.product?.productName || it.productNameSnapshot,
-          unit: it.product?.baseUnit || it.unit,
-          sellingPrice: Number(it.product?.sellingPrice ?? it.unitRate ?? 0)
+          productCode: it.productCodeSnapshot,
+          productName: it.productNameSnapshot,
+          unit: it.unit,
+          sellingPrice: Number(it.unitRate ?? 0)
         });
         if (synced) {
           itemId = synced.id;
@@ -401,12 +383,11 @@ export class OrderService {
       const dispatchedQty = Number(it.dispatchedQuantity || 0);
       const allocatedQty = Number(it.allocatedQuantity || 0);
       const pendingQty = Math.max(0, orderedQty - dispatchedQty);
-      const baseUnit = it.product?.baseUnit || it.item?.unit || 'KG';
+      const baseUnit = it.item?.unit || it.unit || 'KG';
       const pendingBaseQty = computeBaseQuantity({
         quantity: pendingQty,
         unit: it.unit,
-        baseUnit,
-        variantPackWeight: it.variant?.packWeight
+        baseUnit
       });
       const totalStock = stockStats?.totalStock || 0;
       const availableStock = stockStats?.availableStock || 0;
@@ -431,9 +412,6 @@ export class OrderService {
             batchNumber: b.batchNumber,
             warehouseId: b.warehouseId,
             warehouseName: b.warehouse?.name || 'Warehouse',
-            variantId: b.variantId || null,
-            packLabel: b.variant?.packLabel || null,
-            sku: b.variant?.sku || null,
             manufacturingDate: b.manufacturingDate,
             expiryDate: b.expiryDate,
             quantity: Number(b.quantity),
@@ -572,35 +550,22 @@ export class OrderService {
         totalIgst += igst;
         totalTax += itemTax;
 
-        const productRec = item.productId
-          ? await tx.product.findFirst({ where: { id: item.productId, companyId } })
-          : null;
-        if (productRec && (productRec.productType !== 'FG' || !productRec.salesAllowed)) {
-          throw new Error(`"${productRec.productName}" is not a sellable Finished Goods (FG) product.`);
-        }
-        const variantRec = item.variantId
-          ? await tx.productVariant.findFirst({ where: { id: item.variantId, companyId } })
-          : null;
-        const effectiveBaseUnit = productRec?.baseUnit || item.unit || 'KG';
+        const effectiveBaseUnit = item.unit || 'KG';
         const baseQty = computeBaseQuantity({
           quantity: qty,
           unit: item.unit,
-          baseUnit: effectiveBaseUnit,
-          variantPackWeight: variantRec?.packWeight
+          baseUnit: effectiveBaseUnit
         });
 
         const resolvedItem = await InventorySyncService.ensureItemForProduct(tx, companyId, {
-          productId: item.productId,
           itemId: item.itemId,
-          productCode: productRec?.productCode || item.productCodeSnapshot,
-          productName: productRec?.productName || item.productNameSnapshot,
+          productCode: item.productCodeSnapshot,
+          productName: item.productNameSnapshot,
           unit: effectiveBaseUnit,
-          sellingPrice: Number(productRec?.sellingPrice ?? rate)
+          sellingPrice: Number(rate)
         });
 
         itemsCreateData.push({
-          productId: item.productId || null,
-          variantId: variantRec?.id || null,
           itemId: resolvedItem?.id || item.itemId || null,
           productCodeSnapshot: item.productCodeSnapshot || null,
           productNameSnapshot: item.productNameSnapshot || 'Product Item',
@@ -668,6 +633,7 @@ export class OrderService {
           orderDate,
           deliveryDate,
           customerId: customerId!,
+          quotationId: data.quotationId || null,
           leadId: data.leadId || null,
 
           subTotal,
@@ -759,6 +725,20 @@ export class OrderService {
           performedByName: userName
         }
       });
+
+      if (advanceAmount > 0) {
+        await tx.orderActivity.create({
+          data: {
+            orderId: createdOrder.id,
+            activityType: 'PAYMENT_RECORDED',
+            description: `Advance payment of ₹${advanceAmount.toLocaleString('en-IN')} carried over at order creation`,
+            oldValue: '0',
+            newValue: String(advanceAmount),
+            performedById: userId,
+            performedByName: userName
+          }
+        });
+      }
 
       // 9. Attach Documents if any
       if (data.documents && data.documents.length > 0) {
@@ -862,35 +842,22 @@ export class OrderService {
           totalIgst += igst;
           totalTax += itemTax;
 
-          const productRec = item.productId
-            ? await tx.product.findFirst({ where: { id: item.productId, companyId } })
-            : null;
-          if (productRec && (productRec.productType !== 'FG' || !productRec.salesAllowed)) {
-            throw new Error(`"${productRec.productName}" is not a sellable Finished Goods (FG) product.`);
-          }
-          const variantRec = item.variantId
-            ? await tx.productVariant.findFirst({ where: { id: item.variantId, companyId } })
-            : null;
-          const effectiveBaseUnit = productRec?.baseUnit || item.unit || 'KG';
+          const effectiveBaseUnit = item.unit || 'KG';
           const baseQty = computeBaseQuantity({
             quantity: qty,
             unit: item.unit,
-            baseUnit: effectiveBaseUnit,
-            variantPackWeight: variantRec?.packWeight
+            baseUnit: effectiveBaseUnit
           });
 
           const resolvedItem = await InventorySyncService.ensureItemForProduct(tx, companyId, {
-            productId: item.productId,
             itemId: item.itemId,
-            productCode: productRec?.productCode || item.productCodeSnapshot,
-            productName: productRec?.productName || item.productNameSnapshot,
+            productCode: item.productCodeSnapshot,
+            productName: item.productNameSnapshot,
             unit: effectiveBaseUnit,
-            sellingPrice: Number(productRec?.sellingPrice ?? rate)
+            sellingPrice: Number(rate)
           });
 
           itemsCreateData.push({
-            productId: item.productId || null,
-            variantId: variantRec?.id || null,
             itemId: resolvedItem?.id || item.itemId || null,
             productCodeSnapshot: item.productCodeSnapshot || null,
             productNameSnapshot: item.productNameSnapshot || 'Product Item',
@@ -995,7 +962,7 @@ export class OrderService {
   private static async allocateStockForOrder(tx: any, companyId: string, orderId: string) {
     const soItems = await tx.salesOrderItem.findMany({
       where: { salesOrderId: orderId },
-      include: { product: true, variant: true, item: true }
+      include: { item: true }
     });
 
     const shortages: Array<{ productName: string; required: number; available: number; shortfall: number; unit: string }> = [];
@@ -1003,12 +970,11 @@ export class OrderService {
 
     for (const soi of soItems) {
       const pendingQty = Math.max(0, Number(soi.quantity || 0) - Number(soi.dispatchedQuantity || 0));
-      const baseUnit = soi.product?.baseUnit || soi.item?.unit || 'KG';
+      const baseUnit = soi.item?.unit || soi.unit || 'KG';
       const pendingBaseQty = computeBaseQuantity({
         quantity: pendingQty,
         unit: soi.unit,
-        baseUnit,
-        variantPackWeight: soi.variant?.packWeight
+        baseUnit
       });
       const alreadyAllocated = Number(soi.allocatedQuantity || 0);
       let needToAllocate = Math.max(0, pendingBaseQty - alreadyAllocated);
@@ -1017,11 +983,10 @@ export class OrderService {
       let itemId = soi.itemId;
       if (!itemId) {
         const syncedItem = await InventorySyncService.ensureItemForProduct(tx, companyId, {
-          productId: soi.productId,
-          productCode: soi.product?.productCode || soi.productCodeSnapshot,
-          productName: soi.product?.productName || soi.productNameSnapshot,
+          productCode: soi.productCodeSnapshot,
+          productName: soi.productNameSnapshot,
           unit: baseUnit,
-          sellingPrice: Number(soi.product?.sellingPrice ?? soi.unitRate ?? 0)
+          sellingPrice: Number(soi.unitRate ?? 0)
         });
         if (syncedItem) {
           itemId = syncedItem.id;
@@ -1032,7 +997,7 @@ export class OrderService {
         }
       }
 
-      const itemName = soi.productNameSnapshot || soi.product?.productName || soi.item?.name || 'Item';
+      const itemName = soi.productNameSnapshot || soi.item?.name || 'Item';
       if (!itemId) {
         shortages.push({ productName: itemName, required: needToAllocate, available: 0, shortfall: needToAllocate, unit: baseUnit });
         continue;
@@ -1462,8 +1427,8 @@ export class OrderService {
         gstin: order.customer.gstin || undefined
       },
       items: order.items.map((it) => ({
-        name: it.productNameSnapshot || it.product?.productName || 'Product',
-        code: it.productCodeSnapshot || it.product?.productCode || undefined,
+        name: it.productNameSnapshot || it.item?.name || 'Product',
+        code: it.productCodeSnapshot || it.item?.itemCode || undefined,
         quantity: Number(it.quantity),
         unit: it.unit,
         unitRate: Number(it.unitRate),

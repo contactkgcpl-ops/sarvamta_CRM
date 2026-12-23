@@ -37,6 +37,8 @@ export class ProfitLossService {
       const startYear = now.getMonth() >= 3 ? now.getFullYear() - 1 : now.getFullYear() - 2;
       startDate = new Date(startYear, 3, 1, 0, 0, 0, 0);
       endDate = new Date(startYear + 1, 2, 31, 23, 59, 59, 999);
+    } else if (r === 'ALL_TIME' || r === 'ALL') {
+      startDate = new Date(2000, 0, 1, 0, 0, 0, 0);
     } else if (r === 'CUSTOM' && customStart && customEnd) {
       startDate = new Date(customStart);
       startDate.setHours(0, 0, 0, 0);
@@ -48,7 +50,7 @@ export class ProfitLossService {
   }
 
   // ==========================================
-  // MAIN BUSINESS PROFIT & LOSS ANALYTICS
+  // BUSINESS OPERATIONS & SALES ANALYTICS
   // ==========================================
   static async getBusinessProfitLoss(
     companyId: string,
@@ -67,65 +69,67 @@ export class ProfitLossService {
       query.endDate
     );
 
-    // 1. Fetch Sales Orders in Date Range (excluding CANCELLED)
+    // 1. Fetch Active Sales Orders in Date Range (excluding CANCELLED / REJECTED)
     const salesOrderWhere: any = {
       companyId,
-      status: { not: 'CANCELLED' },
+      status: { notIn: ['CANCELLED', 'REJECTED'] },
       orderDate: { gte: startDate, lte: endDate }
     };
     if (query.customerId) salesOrderWhere.customerId = query.customerId;
 
-    const salesOrders = await prisma.salesOrder.findMany({
-      where: salesOrderWhere,
-      include: {
-        customer: { select: { id: true, name: true } },
-        items: {
-          include: {
-            item: {
-              select: {
-                id: true,
-                name: true,
-                itemCode: true,
-                standardCost: true,
-                purchasePrice: true,
-                batches: { select: { quantity: true, costPerUnit: true } }
-              }
-            },
-            product: {
-              select: {
-                id: true,
-                productName: true,
-                productCode: true
+    const [salesOrders, leadsInRange, staffUsers] = await Promise.all([
+      prisma.salesOrder.findMany({
+        where: salesOrderWhere,
+        include: {
+          customer: { select: { id: true, name: true } },
+          lead: {
+            select: {
+              id: true,
+              assignedById: true,
+              assignedToId: true,
+              createdById: true
+            }
+          },
+          items: {
+            include: {
+              item: {
+                select: {
+                  id: true,
+                  name: true,
+                  itemCode: true,
+                  unit: true
+                }
               }
             }
           }
         }
-      }
-    });
-
-    // 2. Fetch Invoices and Payments for Revenue Realization comparison
-    const [salesInvoices, customerPayments] = await Promise.all([
-      prisma.salesInvoice.findMany({
-        where: {
-          companyId,
-          status: 'POSTED',
-          invoiceDate: { gte: startDate, lte: endDate }
-        },
-        select: { grandTotal: true, paidAmount: true, balanceAmount: true }
       }),
-      prisma.customerPayment.findMany({
+      prisma.lead.findMany({
         where: {
           companyId,
-          paymentDate: { gte: startDate, lte: endDate }
+          createdAt: { gte: startDate, lte: endDate }
         },
-        select: { amount: true }
+        select: {
+          id: true,
+          status: true,
+          assignedById: true,
+          assignedToId: true,
+          orderId: true
+        }
+      }),
+      prisma.user.findMany({
+        where: { companyId, isActive: true },
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          email: true
+        },
+        orderBy: { firstName: 'asc' }
       })
     ]);
 
-    const invoicedSales = salesInvoices.reduce((sum, inv) => sum + Number(inv.grandTotal), 0);
-    const realizedCashPayments = customerPayments.reduce((sum, pay) => sum + Number(pay.amount), 0);
-
-    // 3. Fetch Purchase Orders in Date Range (excluding CANCELLED)
+    // 2. Fetch Purchase Orders in Date Range (excluding CANCELLED)
     const poWhere: any = {
       companyId,
       status: { not: 'CANCELLED' },
@@ -135,20 +139,21 @@ export class ProfitLossService {
 
     const purchaseOrders = await prisma.purchaseOrder.findMany({
       where: poWhere,
-      include: {
-        items: true,
-        supplier: { select: { id: true, name: true } }
+      select: {
+        id: true,
+        poDate: true,
+        grandTotal: true,
+        taxableAmount: true
       }
     });
 
-    // 4. Fetch Approved GRNs in Date Range (Goods Received Value)
-    const grnWhere: any = {
-      companyId,
-      status: 'APPROVED',
-      grnDate: { gte: startDate, lte: endDate }
-    };
+    // 3. Fetch Approved GRNs in Date Range (Received Purchase Value)
     const grns = await prisma.gRN.findMany({
-      where: grnWhere,
+      where: {
+        companyId,
+        status: 'APPROVED',
+        grnDate: { gte: startDate, lte: endDate }
+      },
       include: { items: true }
     });
 
@@ -159,303 +164,329 @@ export class ProfitLossService {
       );
     }, 0);
 
-    // 5. Fetch Other Operating Expenses in Date Range
-    const expenseWhere: any = {
-      companyId,
-      expenseDate: { gte: startDate, lte: endDate }
-    };
+    // 4. Fetch Other Operating Expenses in Date Range
     const expenses = await prisma.expense.findMany({
-      where: expenseWhere,
+      where: {
+        companyId,
+        expenseDate: { gte: startDate, lte: endDate }
+      },
       include: { category: true }
     });
 
-    const totalOtherExpenses = expenses.reduce((sum, exp) => sum + Number(exp.amount), 0);
+    const totalOtherExpenses = expenses.reduce((sum, exp) => sum + Number(exp.totalAmount || exp.amount || 0), 0);
 
-    // 6. Net Sales & Cost of Goods Sold (COGS) Calculation
-    // Pre-fetch all items for company to accurately resolve purchase price & standard cost
-    const allCompanyItems = await prisma.item.findMany({
-      where: { companyId },
-      include: { batches: { where: { isDepleted: false } } }
-    });
+    // 5. Total Sales, Order Confirmation & Payment Status Aggregations
+    const CONFIRMED_STATUSES = new Set([
+      'CONFIRMED',
+      'APPROVED',
+      'IN_PROGRESS',
+      'MATERIAL_PENDING',
+      'PARTIALLY_DISPATCHED',
+      'PARTIALLY_COMPLETED',
+      'DISPATCHED',
+      'DELIVERED',
+      'COMPLETED'
+    ]);
 
-    const itemById = new Map<string, any>();
-    const itemByCode = new Map<string, any>();
-    const itemByName = new Map<string, any>();
+    let totalSales = 0;
+    let totalNetSales = 0;
+    let orderPaidAmount = 0;
+    let orderPendingAmount = 0;
 
-    allCompanyItems.forEach((it) => {
-      itemById.set(it.id, it);
-      if (it.itemCode) itemByCode.set(it.itemCode.toUpperCase().trim(), it);
-      if (it.name) itemByName.set(it.name.toLowerCase().trim(), it);
-    });
+    let confirmedOrdersCount = 0;
+    let confirmedOrdersTotal = 0;
+    let confirmedPaidAmount = 0;
+    let confirmedPendingAmount = 0;
 
-    // Pre-fetch recipes to calculate manufacturing cost (BOM)
-    const allRecipes = await prisma.productRecipe.findMany({
-      where: { companyId },
-      include: {
-        items: {
-          include: { rawMaterial: true }
-        }
-      }
-    });
+    let pendingApprovalCount = 0;
+    let pendingApprovalTotal = 0;
 
-    const recipeCostMap = new Map<string, number>();
-    allRecipes.forEach((r) => {
-      let mfgCost = 0;
-      r.items.forEach((ri) => {
-        const rmCost = Number(ri.rawMaterial?.standardCost || 0);
-        mfgCost += Number(ri.quantity) * rmCost;
-      });
-      const baseQ = Number(r.baseQuantity) || 1;
-      recipeCostMap.set(r.productId, mfgCost / baseQ);
-    });
-
-    let totalNetSales = 0; // Excludes GST
-    let totalGrossSales = 0; // Includes GST
-    let totalCOGS = 0; // Actual Cost of Goods Sold (Only sold items)
-
-    const productProfitMap = new Map<
+    // Product-wise sales aggregation (no costing/profit)
+    const productSalesMap = new Map<
       string,
       {
         productId: string;
         productName: string;
         productCode: string;
+        unit: string;
         soldQuantity: number;
         salesValue: number;
-        cogs: number;
-        grossProfit: number;
-        marginPercent: number;
+        orderIds: Set<string>;
       }
     >();
 
+    // Staff-wise Assign By & Assign To aggregation
+    const staffMap = new Map<
+      string,
+      {
+        userId: string;
+        staffName: string;
+        email: string;
+        assignedByInquiries: number;
+        assignedBySalesAmount: number;
+        assignedToInquiries: number;
+        assignedToConvertedCount: number;
+        assignedToSalesAmount: number;
+        assignedToPaidAmount: number;
+        assignedToPendingAmount: number;
+      }
+    >();
+
+    const ensureStaff = (userId: string, name?: string, email?: string) => {
+      if (!staffMap.has(userId)) {
+        staffMap.set(userId, {
+          userId,
+          staffName: name || 'Unknown Staff',
+          email: email || '',
+          assignedByInquiries: 0,
+          assignedBySalesAmount: 0,
+          assignedToInquiries: 0,
+          assignedToConvertedCount: 0,
+          assignedToSalesAmount: 0,
+          assignedToPaidAmount: 0,
+          assignedToPendingAmount: 0
+        });
+      }
+      return staffMap.get(userId)!;
+    };
+
+    staffUsers.forEach((u) => {
+      ensureStaff(u.id, `${u.firstName} ${u.lastName}`.trim(), u.email);
+    });
+
     salesOrders.forEach((order) => {
+      const grand = Number(order.grandTotal || 0);
+      const net = Number(order.taxableAmount || order.grandTotal || 0);
+      const paid = Number(order.paidAmount || 0);
+      const remaining = Math.max(0, Number((grand - paid).toFixed(2)));
+
+      totalSales += grand;
+      totalNetSales += net;
+      orderPaidAmount += paid;
+      orderPendingAmount += remaining;
+
+      if (CONFIRMED_STATUSES.has(order.status)) {
+        confirmedOrdersCount += 1;
+        confirmedOrdersTotal += grand;
+        confirmedPaidAmount += paid;
+        confirmedPendingAmount += remaining;
+      } else {
+        pendingApprovalCount += 1;
+        pendingApprovalTotal += grand;
+      }
+
+      // Product-wise sales items
       order.items.forEach((item) => {
-        const qty = Number(item.quantity);
-        const netItemSales = Number(item.taxableAmount || item.totalAmount);
-        const grossItemSales = Number(item.totalAmount);
+        const qty = Number(item.quantity || 0);
+        const grossItemSales = Number(item.totalAmount || 0);
+        const pName = (item.productNameSnapshot || item.item?.name || 'General Product').trim();
+        const pCode = (item.productCodeSnapshot || item.item?.itemCode || 'ITEM').trim();
+        const pUnit = item.unit || item.item?.unit || 'KG';
+        const pKey = item.itemId || `${pCode}::${pName.toLowerCase()}`;
 
-        // Calculate Cost Per Unit: Manufacturing cost or Purchase cost of sold item
-        let unitCost = 0;
-        const matchedItem =
-          item.item ||
-          (item.itemId ? itemById.get(item.itemId) : null) ||
-          (item.productCodeSnapshot ? itemByCode.get(item.productCodeSnapshot.toUpperCase().trim()) : null) ||
-          (item.productNameSnapshot ? itemByName.get(item.productNameSnapshot.toLowerCase().trim()) : null);
-
-        if (matchedItem) {
-          const batches = matchedItem.batches || [];
-          const totalBatchQty = batches.reduce((s: number, b: any) => s + Number(b.quantity), 0);
-          if (totalBatchQty > 0) {
-            const totalVal = batches.reduce((s: number, b: any) => s + Number(b.quantity) * Number(b.costPerUnit), 0);
-            unitCost = totalVal / totalBatchQty;
-          }
-          if (unitCost === 0) {
-            unitCost = Number(matchedItem.standardCost || matchedItem.purchasePrice || 0);
-          }
-        }
-
-        // Check Product Recipe (Manufacturing BOM Cost)
-        if (unitCost === 0 && item.productId && recipeCostMap.has(item.productId)) {
-          unitCost = recipeCostMap.get(item.productId)!;
-        }
-
-        // Fallback: 70% of selling price if no cost master is configured
-        if (unitCost === 0 && Number(item.unitRate) > 0) {
-          unitCost = Number(item.unitRate) * 0.7;
-        }
-
-        const itemCOGS = qty * unitCost;
-
-        totalNetSales += netItemSales;
-        totalGrossSales += grossItemSales;
-        totalCOGS += itemCOGS;
-
-        // Group by product
-        const pId = item.productId || item.itemId || item.productCodeSnapshot || 'PROD-GEN';
-        const pName = item.productNameSnapshot || item.item?.name || item.product?.productName || 'General Product';
-        const pCode = item.productCodeSnapshot || item.item?.itemCode || item.product?.productCode || 'PRD';
-
-        const existing = productProfitMap.get(pId) || {
-          productId: pId,
+        const existing = productSalesMap.get(pKey) || {
+          productId: pKey,
           productName: pName,
           productCode: pCode,
+          unit: pUnit,
           soldQuantity: 0,
           salesValue: 0,
-          cogs: 0,
-          grossProfit: 0,
-          marginPercent: 0
+          orderIds: new Set<string>()
         };
 
         existing.soldQuantity += qty;
-        existing.salesValue += netItemSales;
-        existing.cogs += itemCOGS;
-        existing.grossProfit = existing.salesValue - existing.cogs;
-        existing.marginPercent = existing.salesValue > 0 ? (existing.grossProfit / existing.salesValue) * 100 : 0;
-
-        productProfitMap.set(pId, existing);
+        existing.salesValue += grossItemSales;
+        existing.orderIds.add(order.id);
+        productSalesMap.set(pKey, existing);
       });
+
+      // Staff Assign By sales amount (from Lead.assignedById)
+      const assignById = order.lead?.assignedById;
+      if (assignById) {
+        const s = ensureStaff(assignById);
+        s.assignedBySalesAmount += grand;
+      }
+
+      // Staff Assign To sales amount (from Order.assignedToId or Lead.assignedToId)
+      const assignToId = order.assignedToId || order.lead?.assignedToId;
+      if (assignToId) {
+        const s = ensureStaff(assignToId);
+        s.assignedToSalesAmount += grand;
+        s.assignedToPaidAmount += paid;
+        s.assignedToPendingAmount += remaining;
+      }
     });
 
-    // 7. Core Calculations
-    const totalPurchase = purchaseOrders.reduce(
-      (sum, po) => sum + Number(po.taxableAmount || po.grandTotal),
-      0
-    );
+    // Lead Inquiry counts per staff & overall
+    let convertedInquiries = 0;
+    let lostInquiries = 0;
+    let activeInquiries = 0;
 
-    const grossProfit = totalNetSales - totalCOGS;
-    const netProfit = grossProfit - totalOtherExpenses;
+    leadsInRange.forEach((ld) => {
+      if (ld.status === 'CONVERTED') convertedInquiries += 1;
+      else if (ld.status === 'LOST') lostInquiries += 1;
+      else activeInquiries += 1;
 
-    const grossProfitMargin = totalNetSales > 0 ? (grossProfit / totalNetSales) * 100 : 0;
-    const netProfitMargin = totalNetSales > 0 ? (netProfit / totalNetSales) * 100 : 0;
+      if (ld.assignedById) {
+        const s = ensureStaff(ld.assignedById);
+        s.assignedByInquiries += 1;
+      }
+      if (ld.assignedToId) {
+        const s = ensureStaff(ld.assignedToId);
+        s.assignedToInquiries += 1;
+        if (ld.status === 'CONVERTED') {
+          s.assignedToConvertedCount += 1;
+        }
+      }
+    });
 
-    // 8. Expense Breakdown (Pie/Donut Dataset)
+    const totalPurchase = purchaseOrders.reduce((sum, po) => sum + Number(po.grandTotal || 0), 0);
+
+    // 6. Expense Breakdown
     const expenseCatMap = new Map<string, number>();
     expenses.forEach((exp) => {
       const cName = exp.category?.name || 'General Operations';
-      expenseCatMap.set(cName, (expenseCatMap.get(cName) || 0) + Number(exp.amount));
+      expenseCatMap.set(cName, (expenseCatMap.get(cName) || 0) + Number(exp.totalAmount || exp.amount || 0));
     });
 
     const expenseBreakdown = Array.from(expenseCatMap.entries())
       .map(([name, value]) => ({ name, value }))
       .sort((a, b) => b.value - a.value);
 
-    // 9. Product-wise Profit Table / Chart
-    const productProfits = Array.from(productProfitMap.values())
-      .sort((a, b) => b.salesValue - a.salesValue)
-      .slice(0, 10);
+    // 7. Product-wise Sales List (sorted highest sales first)
+    const productSales = Array.from(productSalesMap.values())
+      .map((p) => ({
+        productId: p.productId,
+        productName: p.productName,
+        productCode: p.productCode,
+        unit: p.unit,
+        soldQuantity: Number(p.soldQuantity.toFixed(3)),
+        salesValue: Number(p.salesValue.toFixed(2)),
+        orderCount: p.orderIds.size
+      }))
+      .sort((a, b) => b.salesValue - a.salesValue);
 
-    // 10. Monthly Trend Aggregations (Last 6 Months)
+    // 8. Staff-wise Performance List
+    const staffPerformance = Array.from(staffMap.values())
+      .filter(
+        (s) =>
+          s.assignedByInquiries > 0 ||
+          s.assignedBySalesAmount > 0 ||
+          s.assignedToInquiries > 0 ||
+          s.assignedToSalesAmount > 0
+      )
+      .sort(
+        (a, b) =>
+          b.assignedToSalesAmount +
+          b.assignedBySalesAmount -
+          (a.assignedToSalesAmount + a.assignedBySalesAmount) ||
+          b.assignedToInquiries - a.assignedToInquiries
+      );
+
+    // 9. Monthly Trend Aggregations (Last 6 Months: Sales vs Purchase vs Expenses)
     const monthsBack = 6;
     const nowRef = new Date();
     const monthlyDataMap = new Map<
       string,
-      {
-        month: string;
-        sales: number;
-        purchase: number;
-        cogs: number;
-        grossProfit: number;
-        expenses: number;
-        netProfit: number;
-      }
+      { month: string; sales: number; purchase: number; expenses: number }
     >();
 
     for (let i = monthsBack - 1; i >= 0; i--) {
       const d = new Date(nowRef.getFullYear(), nowRef.getMonth() - i, 1);
       const key = d.toLocaleString('default', { month: 'short', year: '2-digit' });
-      monthlyDataMap.set(key, {
-        month: key,
-        sales: 0,
-        purchase: 0,
-        cogs: 0,
-        grossProfit: 0,
-        expenses: 0,
-        netProfit: 0
-      });
+      monthlyDataMap.set(key, { month: key, sales: 0, purchase: 0, expenses: 0 });
     }
 
-    // Populate monthly sales and cogs
     salesOrders.forEach((o) => {
       const key = new Date(o.orderDate).toLocaleString('default', { month: 'short', year: '2-digit' });
       if (monthlyDataMap.has(key)) {
-        const m = monthlyDataMap.get(key)!;
-        const net = Number(o.taxableAmount || o.grandTotal);
-        // Estimate cogs
-        const estCogs = net * 0.7;
-        m.sales += net;
-        m.cogs += estCogs;
-        m.grossProfit = m.sales - m.cogs;
-        m.netProfit = m.grossProfit - m.expenses;
+        monthlyDataMap.get(key)!.sales += Number(o.grandTotal || 0);
       }
     });
 
-    // Populate monthly purchases
     purchaseOrders.forEach((po) => {
       const key = new Date(po.poDate).toLocaleString('default', { month: 'short', year: '2-digit' });
       if (monthlyDataMap.has(key)) {
-        const m = monthlyDataMap.get(key)!;
-        m.purchase += Number(po.taxableAmount || po.grandTotal);
+        monthlyDataMap.get(key)!.purchase += Number(po.grandTotal || 0);
       }
     });
 
-    // Populate monthly expenses
     expenses.forEach((e) => {
       const key = new Date(e.expenseDate).toLocaleString('default', { month: 'short', year: '2-digit' });
       if (monthlyDataMap.has(key)) {
-        const m = monthlyDataMap.get(key)!;
-        m.expenses += Number(e.amount);
-        m.netProfit = m.grossProfit - m.expenses;
+        monthlyDataMap.get(key)!.expenses += Number(e.totalAmount || e.amount || 0);
       }
     });
 
     const monthlyPerformance = Array.from(monthlyDataMap.values());
 
-    // 11. Inventory Valuation Summary
+    // 10. Current Inventory Valuation & Stock Health
     const stockBatches = await prisma.stockBatch.findMany({
       where: { companyId, isDepleted: false },
-      include: { item: true }
+      select: { quantity: true, costPerUnit: true }
     });
 
-    const currentStockQty = stockBatches.reduce((s, b) => s + Number(b.quantity), 0);
+    const currentStockQty = stockBatches.reduce((s, b) => s + Number(b.quantity || 0), 0);
     const currentStockValuation = stockBatches.reduce(
-      (s, b) => s + Number(b.quantity) * Number(b.costPerUnit),
+      (s, b) => s + Number(b.quantity || 0) * Number(b.costPerUnit || 0),
       0
     );
 
     const allItems = await prisma.item.findMany({
       where: { companyId, isActive: true },
-      include: { batches: { where: { isDepleted: false } } }
+      include: { batches: { where: { isDepleted: false }, select: { quantity: true } } }
     });
 
     let lowStockCount = 0;
     let outOfStockCount = 0;
     allItems.forEach((it) => {
-      const q = it.batches.reduce((s, b) => s + Number(b.quantity), 0);
+      const q = it.batches.reduce((s, b) => s + Number(b.quantity || 0), 0);
       if (q === 0) outOfStockCount += 1;
       else if (q <= Number(it.minStockLevel || 10)) lowStockCount += 1;
     });
 
-    // 12. Summary Table Data with Formulas
+    // 11. Clean Operational Summary Table (no COGS/profit)
     const summaryTable = [
       {
-        particulars: 'Total Net Sales (A)',
-        amount: totalNetSales,
-        percentOfSales: 100,
-        formula: 'Sum of Sales Order taxable values (excluding GST) in period',
+        particulars: 'Total Sales (Active Orders)',
+        amount: totalSales,
+        detail: `${salesOrders.length} Orders (Net Excl. GST: ₹${totalNetSales.toLocaleString('en-IN', { maximumFractionDigits: 2 })})`,
         drilldownUrl: '/orders'
       },
       {
-        particulars: 'Cost of Sold Products / Manufacturing Cost (B)',
-        amount: totalCOGS,
-        percentOfSales: totalNetSales > 0 ? (totalCOGS / totalNetSales) * 100 : 0,
-        formula: 'Cost/Bhav of goods sold (Total Purchases minus Unsold Stock in Inventory)',
-        drilldownUrl: '/inventory'
+        particulars: 'Confirmed Orders — Total Value',
+        amount: confirmedOrdersTotal,
+        detail: `${confirmedOrdersCount} Confirmed Orders (${pendingApprovalCount} Pending Approval: ₹${pendingApprovalTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })})`,
+        drilldownUrl: '/orders'
       },
       {
-        particulars: 'Gross Profit (C = A - B)',
-        amount: grossProfit,
-        percentOfSales: grossProfitMargin,
-        formula: 'Net Sales - Cost of Sold Products',
-        drilldownUrl: '/dashboard'
+        particulars: 'Confirmed Orders — Amount Received',
+        amount: confirmedPaidAmount,
+        detail: `Overall Order Collection Received: ₹${orderPaidAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`,
+        drilldownUrl: '/orders'
       },
       {
-        particulars: 'Other Operating Expenses (D)',
+        particulars: 'Confirmed Orders — Pending Amount',
+        amount: confirmedPendingAmount,
+        detail: `Overall Order Balance Pending: ₹${orderPendingAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`,
+        drilldownUrl: '/orders'
+      },
+      {
+        particulars: 'Total Purchase (PO Value)',
+        amount: totalPurchase,
+        detail: `${purchaseOrders.length} Purchase Orders (GRN Received: ₹${receivedPurchaseValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })})`,
+        drilldownUrl: '/purchase'
+      },
+      {
+        particulars: 'Other Expenses',
         amount: totalOtherExpenses,
-        percentOfSales: totalNetSales > 0 ? (totalOtherExpenses / totalNetSales) * 100 : 0,
-        formula: 'Electricity, Salaries, Rent, Transport & Operations',
+        detail: `${expenses.length} Expense Entries recorded`,
         drilldownUrl: '/expenses'
       },
       {
-        particulars: 'Net Profit (E = C - D)',
-        amount: netProfit,
-        percentOfSales: netProfitMargin,
-        formula: 'Gross Profit - Other Operating Expenses',
-        drilldownUrl: '/dashboard'
-      },
-      {
-        particulars: 'Unsold Inventory Asset Value (Stock)',
+        particulars: 'Inventory Stock Value',
         amount: currentStockValuation,
-        percentOfSales: totalNetSales > 0 ? (currentStockValuation / totalNetSales) * 100 : 0,
-        formula: 'Remaining unsold stock safe in warehouse (Asset — NOT deducted from profit)',
+        detail: `${currentStockQty.toLocaleString('en-IN')} Units in Stock (${lowStockCount} Low / ${outOfStockCount} Out of Stock)`,
         drilldownUrl: '/inventory'
       }
     ];
@@ -467,34 +498,34 @@ export class ProfitLossService {
         endDate: endDate.toISOString()
       },
       kpi: {
-        totalSales: totalNetSales,
-        totalGrossSales,
-        invoicedSales,
-        realizedCashPayments,
+        totalSales,
+        totalNetSales,
+        totalOrdersCount: salesOrders.length,
+        orderPaidAmount,
+        orderPendingAmount,
+        confirmedOrdersCount,
+        confirmedOrdersTotal,
+        confirmedPaidAmount,
+        confirmedPendingAmount,
+        pendingApprovalCount,
+        pendingApprovalTotal,
+        totalInquiries: leadsInRange.length,
+        convertedInquiries,
+        activeInquiries,
+        lostInquiries,
         totalPurchase,
+        totalPurchaseCount: purchaseOrders.length,
         receivedPurchaseValue,
-        cogs: totalCOGS,
-        grossProfit,
         otherExpenses: totalOtherExpenses,
-        netProfit,
-        grossProfitMargin: Number(grossProfitMargin.toFixed(2)),
-        netProfitMargin: Number(netProfitMargin.toFixed(2))
+        expensesCount: expenses.length,
+        inventoryValue: currentStockValuation,
+        inventoryQty: currentStockQty
       },
       graphs: {
-        monthlySalesVsPurchase: monthlyPerformance.map((m) => ({
-          month: m.month,
-          sales: m.sales,
-          purchase: m.purchase
-        })),
-        grossVsNetProfit: monthlyPerformance.map((m) => ({
-          month: m.month,
-          grossProfit: m.grossProfit,
-          otherExpenses: m.expenses,
-          netProfit: m.netProfit
-        })),
+        monthlySalesVsPurchase: monthlyPerformance,
         expenseBreakdown,
-        productProfits,
-        monthlyPerformance,
+        productSales,
+        staffPerformance,
         inventoryValuation: {
           currentStockQty,
           currentStockValuation,

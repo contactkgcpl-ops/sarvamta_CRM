@@ -4,44 +4,6 @@ import { ProductionService } from './production.service';
 import { logActivity } from '../../services/audit.service';
 
 export class ProductionController {
-  // Direct Production Entry (FG + SKU + Batch + Mfg/Expiry + Recipe RM/PM consumption)
-  static async getNextBatchNumber(req: AuthRequest, res: Response, next: NextFunction) {
-    try {
-      const batchNumber = await ProductionService.getNextBatchNumber(req.user!.companyId);
-      return res.json({ success: true, data: { batchNumber } });
-    } catch (err) { next(err); }
-  }
-
-  static async getProductionEntries(req: AuthRequest, res: Response, next: NextFunction) {
-    try {
-      const entries = await ProductionService.getProductionEntries(req.user!.companyId);
-      return res.json({ success: true, data: entries });
-    } catch (err) { next(err); }
-  }
-
-  static async createProductionEntry(req: AuthRequest, res: Response, next: NextFunction) {
-    try {
-      const result = await ProductionService.createDirectProductionEntry(
-        req.user!.companyId,
-        req.user!.id,
-        req.body
-      );
-      await logActivity({
-        companyId: req.user!.companyId,
-        userId: req.user!.id,
-        module: 'PRODUCTION',
-        action: 'PRODUCTION_ENTRY',
-        entityId: result.entry.id,
-        entityType: 'ProductionEntry'
-      });
-      return res.status(201).json({
-        success: true,
-        message: `Production Entry saved — Batch ${result.batchNumber} added to inventory`,
-        data: result
-      });
-    } catch (err) { next(err); }
-  }
-
   // BOM
   static async getBOMs(req: AuthRequest, res: Response, next: NextFunction) {
     try {

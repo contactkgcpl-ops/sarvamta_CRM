@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { CRMController } from './crm.controller';
+import { QuotationPIController } from './quotation-pi.controller';
 import { authenticateToken } from '../../middleware/auth.middleware';
 import { requirePermission } from '../../middleware/rbac.middleware';
 
@@ -20,8 +21,6 @@ router.patch('/leads/:id/status', authenticateToken, requirePermission('CRM', 'E
 router.patch('/leads/:id/reopen', authenticateToken, requirePermission('CRM', 'EDIT'), CRMController.reopenLead);
 router.post('/leads/:id/notes', authenticateToken, requirePermission('CRM', 'EDIT'), CRMController.addLeadNote);
 router.post('/leads/:id/convert', authenticateToken, requirePermission('CRM', 'EDIT'), CRMController.convertLead);
-router.get('/leads/:id/products', authenticateToken, requirePermission('CRM', 'VIEW'), CRMController.getLeadProducts);
-router.put('/leads/:id/products', authenticateToken, requirePermission('CRM', 'EDIT'), CRMController.setLeadProducts);
 
 // ==========================================
 // FOLLOW-UPS ROUTES
@@ -43,5 +42,22 @@ router.get('/customers/:id', authenticateToken, requirePermission('CRM', 'VIEW')
 router.get('/quotations', authenticateToken, requirePermission('CRM', 'VIEW'), CRMController.getQuotations);
 router.post('/quotations', authenticateToken, requirePermission('CRM', 'CREATE'), CRMController.createQuotation);
 router.put('/quotations/:id/status', authenticateToken, requirePermission('CRM', 'APPROVE'), CRMController.updateQuotationStatus);
+
+// Lead-scoped Quotations, Email Confirmation, Optional Customer PO & Proforma Invoices (PI)
+router.get('/leads/:leadId/quotations', authenticateToken, requirePermission('CRM', 'VIEW'), QuotationPIController.getLeadQuotations);
+router.post('/leads/:leadId/quotations', authenticateToken, requirePermission('CRM', 'CREATE'), QuotationPIController.createLeadQuotation);
+router.put('/quotations/:id', authenticateToken, requirePermission('CRM', 'EDIT'), QuotationPIController.updateQuotation);
+router.get('/quotations/:id/pdf', authenticateToken, requirePermission('CRM', 'VIEW'), QuotationPIController.downloadQuotationPdf);
+router.post('/quotations/:id/send-email', authenticateToken, requirePermission('CRM', 'EDIT'), QuotationPIController.sendQuotationEmail);
+router.post('/quotations/:id/confirm', authenticateToken, requirePermission('CRM', 'EDIT'), QuotationPIController.confirmQuotationManual);
+router.patch('/quotations/:id/po', authenticateToken, requirePermission('CRM', 'EDIT'), QuotationPIController.attachCustomerPo);
+router.post('/quotations/:id/convert-to-order', authenticateToken, requirePermission('CRM', 'EDIT'), QuotationPIController.convertQuotationToOrder);
+
+router.get('/leads/:leadId/proforma-invoices', authenticateToken, requirePermission('CRM', 'VIEW'), QuotationPIController.getLeadProformaInvoices);
+router.post('/proforma-invoices', authenticateToken, requirePermission('CRM', 'CREATE'), QuotationPIController.createProformaInvoice);
+router.get('/proforma-invoices/:id/pdf', authenticateToken, requirePermission('CRM', 'VIEW'), QuotationPIController.downloadProformaInvoicePdf);
+router.post('/proforma-invoices/:id/send-email', authenticateToken, requirePermission('CRM', 'EDIT'), QuotationPIController.sendProformaInvoiceEmail);
+router.patch('/proforma-invoices/:id/payment', authenticateToken, requirePermission('CRM', 'EDIT'), QuotationPIController.recordProformaPayment);
+router.post('/proforma-invoices/:id/convert-to-order', authenticateToken, requirePermission('CRM', 'EDIT'), QuotationPIController.convertProformaToOrder);
 
 export default router;

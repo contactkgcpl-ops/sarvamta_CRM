@@ -50,6 +50,34 @@ function resolveDateRangeFilter(query: {
 
 export class SessionService {
   /**
+   * Closes all currently active sessions for a user.
+   */
+  static async closeAllUserSessions(
+    userId: string,
+    logoutType: 'MANUAL' | 'AUTO_NEXT_LOGIN' | 'FORCED' = 'FORCED'
+  ) {
+    const now = new Date();
+    const openSessions = await prisma.userSessionLog.findMany({
+      where: { userId, isActive: true }
+    });
+
+    for (const open of openSessions) {
+      const durationMinutes = Math.max(0, Math.round((now.getTime() - open.loginAt.getTime()) / 60000));
+      await prisma.userSessionLog.update({
+        where: { id: open.id },
+        data: {
+          logoutAt: now,
+          durationMinutes,
+          logoutType,
+          isActive: false
+        }
+      });
+    }
+
+    return openSessions.length;
+  }
+
+  /**
    * Records a login session and closes any stale open session for the user.
    */
   static async startSession(params: {
@@ -61,22 +89,7 @@ export class SessionService {
     const now = new Date();
     const workDate = formatWorkDate(now);
 
-    const openSessions = await prisma.userSessionLog.findMany({
-      where: { userId: params.userId, isActive: true }
-    });
-
-    for (const open of openSessions) {
-      const durationMinutes = Math.max(0, Math.round((now.getTime() - open.loginAt.getTime()) / 60000));
-      await prisma.userSessionLog.update({
-        where: { id: open.id },
-        data: {
-          logoutAt: now,
-          durationMinutes,
-          logoutType: 'AUTO_NEXT_LOGIN',
-          isActive: false
-        }
-      });
-    }
+    await this.closeAllUserSessions(params.userId, 'AUTO_NEXT_LOGIN');
 
     return prisma.userSessionLog.create({
       data: {

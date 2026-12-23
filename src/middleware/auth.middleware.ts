@@ -65,6 +65,19 @@ export async function authenticateToken(
       });
     }
 
+    if (decoded.sessionId) {
+      const activeSession = await prisma.userSessionLog.findUnique({
+        where: { id: decoded.sessionId },
+        select: { isActive: true }
+      });
+      if (!activeSession || !activeSession.isActive) {
+        return res.status(401).json({
+          success: false,
+          message: 'Session has ended or been revoked. Please sign in again.'
+        });
+      }
+    }
+
     const roles: string[] = [];
     const permissionsSet = new Set<string>();
 

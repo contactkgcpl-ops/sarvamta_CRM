@@ -145,7 +145,7 @@ export class SalesService {
       const isAvailable = totalAvailable >= requiredQty;
 
       return {
-        itemId: orderItem.itemId || orderItem.productId,
+        itemId: orderItem.itemId || null,
         itemCode: orderItem.item?.itemCode || orderItem.productCodeSnapshot || 'PROD',
         itemName: orderItem.item?.name || orderItem.productNameSnapshot || 'Product',
         unit: orderItem.unit,

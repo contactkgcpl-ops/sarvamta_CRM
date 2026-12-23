@@ -5,11 +5,6 @@ import { requirePermission } from '../../middleware/rbac.middleware';
 
 const router = Router();
 
-// Direct Production Entry & Batch Generation
-router.get('/entries', authenticateToken, requirePermission('INVENTORY', 'VIEW'), ProductionController.getProductionEntries);
-router.get('/next-batch', authenticateToken, requirePermission('INVENTORY', 'VIEW'), ProductionController.getNextBatchNumber);
-router.post('/entries', authenticateToken, requirePermission('INVENTORY', 'CREATE'), ProductionController.createProductionEntry);
-
 // BOM
 router.get('/bom', authenticateToken, requirePermission('PRODUCTION', 'VIEW'), ProductionController.getBOMs);
 router.post('/bom', authenticateToken, requirePermission('PRODUCTION', 'CREATE'), ProductionController.createBOM);

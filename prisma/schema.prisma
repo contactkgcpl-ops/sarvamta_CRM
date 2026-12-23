@@ -45,21 +45,13 @@ model Company {
   materialIssues       MaterialIssue[]
   notifications        Notification[]
   paymentVouchers      PaymentVoucher[]
-  products             Product[]
-  productCategories    ProductCategory[]
-  unitMasters          UnitMaster[]
-  brandMasters         BrandMaster[]
-  sellingPriceHistories SellingPriceHistory[]
-  productRecipes       ProductRecipe[]
   productionOrders     ProductionOrder[]
-  productionEntries    ProductionEntry[]
   productionPlans      ProductionPlan[]
   purchaseOrders       PurchaseOrder[]
   purchaseRequisitions PurchaseRequisition[]
   purchaseReturns      PurchaseReturn[]
   qualityInspections   QualityInspection[]
   quotations           Quotation[]
-  rawMaterials         RawMaterial[]
   receiptVouchers      ReceiptVoucher[]
   roles                Role[]
   salesInvoices        SalesInvoice[]
@@ -76,6 +68,9 @@ model Company {
   expenseCategories    ExpenseCategory[]
   tasks                Task[]
   userSessionLogs      UserSessionLog[]
+  emailConfig          EmailConfig?
+  proformaInvoices     ProformaInvoice[]
+  emailLogs            EmailLog[]
 }
 
 model Branch {
@@ -132,10 +127,10 @@ model User {
   followUps           FollowUp[]
   leadsConverted      Lead[]           @relation("ConvertedLeads")
   leadsCreated        Lead[]           @relation("CreatedLeads")
+  leadsAssignedBy     Lead[]           @relation("AssignedByLeads")
   leadsAssigned       Lead[]           @relation("AssignedLeads")
   leadFollowUps       LeadFollowUp[]   @relation("AssignedLeadFollowUps")
   notifications       Notification[]
-  productsCreated     Product[]        @relation("CreatedProducts")
   approvedSalesOrders SalesOrder[]     @relation("ApprovedSalesOrders")
   createdSalesOrders  SalesOrder[]     @relation("CreatedSalesOrders")
   assignedSalesOrders SalesOrder[]     @relation("AssignedSalesOrders")
@@ -263,15 +258,12 @@ model Lead {
   email               String?
   alternatePhone      String?
   source              String         @default("WEBSITE")
-  interestedIn        String?
   requirementDetails  String?
-  estimatedBudget     Decimal        @default(0)
-  expectedValue       Decimal        @default(0)
-  expectedOrderValue  Decimal        @default(0)
   expectedClosingDate DateTime?
   priority            String         @default("MEDIUM")
   status              String         @default("NEW")
   assignedToId        String?
+  assignedById        String?
   createdById         String?
   nextFollowUpAt      DateTime?
   convertedAt         DateTime?
@@ -288,12 +280,14 @@ model Lead {
   customer            Customer?      @relation(fields: [customerId], references: [id])
   convertedBy         User?          @relation("ConvertedLeads", fields: [convertedById], references: [id])
   createdBy           User?          @relation("CreatedLeads", fields: [createdById], references: [id])
+  assignedBy          User?          @relation("AssignedByLeads", fields: [assignedById], references: [id])
   assignedTo          User?          @relation("AssignedLeads", fields: [assignedToId], references: [id])
   company             Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
   activities          LeadActivity[]
   followUps           LeadFollowUp[]
-  products            LeadProduct[]
   quotations          Quotation[]
+  proformaInvoices    ProformaInvoice[]
+  emailLogs           EmailLog[]
   sourceOrders        SalesOrder[]   @relation("OrderSourceLead")
 
   @@index([companyId, status])
@@ -330,6 +324,7 @@ model Customer {
   followUps       FollowUp[]
   leads           Lead[]
   quotations      Quotation[]
+  proformaInvoices ProformaInvoice[]
   salesInvoices   SalesInvoice[]
   salesOrders     SalesOrder[]
 
@@ -400,43 +395,67 @@ model FollowUp {
 }
 
 model Quotation {
-  id                 String          @id @default(uuid())
-  companyId          String
-  quotationNumber    String          @unique
-  quotationDate      DateTime        @default(now())
-  customerId         String?
-  leadId             String?
-  validUntil         DateTime
-  subTotal           Decimal         @default(0)
-  discountAmount     Decimal         @default(0)
-  taxAmount          Decimal         @default(0)
-  totalAmount        Decimal         @default(0)
-  status             String          @default("DRAFT")
-  termsAndConditions String?
-  notes              String?
-  createdBy          String?
-  createdAt          DateTime        @default(now())
-  updatedAt          DateTime        @updatedAt
-  lead               Lead?           @relation(fields: [leadId], references: [id])
-  customer           Customer?       @relation(fields: [customerId], references: [id])
-  company            Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  items              QuotationItem[]
-  salesOrders        SalesOrder[]
+  id                   String            @id @default(uuid())
+  companyId            String
+  quotationNumber      String            @unique
+  quotationDate        DateTime          @default(now())
+  revisionNo           Int               @default(1)
+  parentQuotationId    String?
+  customerId           String?
+  leadId               String?
+  validUntil           DateTime
+  subTotal             Decimal           @default(0)
+  discountAmount       Decimal           @default(0)
+  taxAmount            Decimal           @default(0)
+  totalAmount          Decimal           @default(0)
+  status               String            @default("DRAFT")
+  paymentTerms         String?
+  deliveryTerms        String?
+  termsAndConditions   String?
+  notes                String?
+  sentAt               DateTime?
+  sentToEmail          String?
+  acceptedAt           DateTime?
+  confirmationType     String?
+  confirmationToken    String?           @unique
+  confirmationRemarks  String?
+  customerPoNumber     String?
+  customerPoDate       DateTime?
+  customerPoAttachment String?
+  assignedToId         String?
+  createdBy            String?
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+  lead                 Lead?             @relation(fields: [leadId], references: [id])
+  customer             Customer?         @relation(fields: [customerId], references: [id])
+  company              Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  parentQuotation      Quotation?        @relation("QuotationRevisions", fields: [parentQuotationId], references: [id], onDelete: SetNull)
+  revisions            Quotation[]       @relation("QuotationRevisions")
+  items                QuotationItem[]
+  proformaInvoices     ProformaInvoice[]
+  salesOrders          SalesOrder[]
+
+  @@index([companyId, leadId])
+  @@index([companyId, status])
 }
 
 model QuotationItem {
   id              String    @id @default(uuid())
   quotationId     String
-  itemId          String
+  itemId          String?
+  productCode     String?
+  productName     String    @default("")
+  hsnCode         String?
   description     String?
   quantity        Decimal
-  unit            String
+  unit            String    @default("KG")
   unitRate        Decimal
   discountPercent Decimal   @default(0)
+  taxableAmount   Decimal   @default(0)
   taxRate         Decimal   @default(18)
   taxAmount       Decimal   @default(0)
   totalAmount     Decimal
-  item            Item      @relation(fields: [itemId], references: [id])
+  item            Item?     @relation(fields: [itemId], references: [id])
   quotation       Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
 }
 
@@ -497,6 +516,7 @@ model SalesOrder {
   updatedAt             DateTime          @updatedAt
   dispatchNotes         DispatchNote[]
   convertedFromLeads    Lead[]            @relation("LeadOrder")
+  proformaInvoices      ProformaInvoice[] @relation("PIOrder")
   activities            OrderActivity[]
   documents             OrderDocument[]
   productionOrders      ProductionOrder[]
@@ -519,34 +539,28 @@ model SalesOrder {
 }
 
 model SalesOrderItem {
-  id                  String          @id @default(uuid())
+  id                  String     @id @default(uuid())
   salesOrderId        String
   itemId              String?
-  productId           String?
-  variantId           String?
   productCodeSnapshot String?
   productNameSnapshot String?
   quantity            Decimal
   baseQuantity        Decimal?
-  allocatedQuantity   Decimal         @default(0)
-  dispatchedQuantity  Decimal         @default(0)
+  allocatedQuantity   Decimal    @default(0)
+  dispatchedQuantity  Decimal    @default(0)
   unit                String
   unitRate            Decimal
-  discountPercent     Decimal         @default(0)
-  discountAmount      Decimal         @default(0)
-  taxRate             Decimal         @default(18)
-  taxableAmount       Decimal         @default(0)
-  taxAmount           Decimal         @default(0)
+  discountPercent     Decimal    @default(0)
+  discountAmount      Decimal    @default(0)
+  taxRate             Decimal    @default(18)
+  taxableAmount       Decimal    @default(0)
+  taxAmount           Decimal    @default(0)
   totalAmount         Decimal
   remarks             String?
-  variant             ProductVariant? @relation(fields: [variantId], references: [id])
-  product             Product?        @relation(fields: [productId], references: [id])
-  item                Item?           @relation(fields: [itemId], references: [id])
-  salesOrder          SalesOrder      @relation(fields: [salesOrderId], references: [id], onDelete: Cascade)
+  item                Item?      @relation(fields: [itemId], references: [id])
+  salesOrder          SalesOrder @relation(fields: [salesOrderId], references: [id], onDelete: Cascade)
 
   @@index([salesOrderId])
-  @@index([productId])
-  @@index([variantId])
 }
 
 model OrderActivity {
@@ -700,7 +714,6 @@ model VendorProduct {
   id                  String                      @id @default(uuid())
   companyId           String
   supplierId          String
-  productId           String?
   itemId              String?
   productName         String
   productCode         String
@@ -723,7 +736,6 @@ model VendorProduct {
   createdAt           DateTime                    @default(now())
   updatedAt           DateTime                    @updatedAt
   item                Item?                       @relation(fields: [itemId], references: [id])
-  Product             Product?                    @relation(fields: [productId], references: [id])
   Supplier            Supplier                    @relation(fields: [supplierId], references: [id], onDelete: Cascade)
   company             Company                     @relation(fields: [companyId], references: [id], onDelete: Cascade)
   priceHistory        VendorProductPriceHistory[]
@@ -775,7 +787,6 @@ model PurchaseRequisitionItem {
   id            String              @id @default(uuid())
   prId          String
   itemId        String?
-  productId     String?
   productName   String?
   productCode   String?
   quantity      Decimal
@@ -846,7 +857,6 @@ model PurchaseOrderItem {
   id                   String        @id @default(uuid())
   poId                 String
   itemId               String?
-  productId            String?
   productName          String?
   productCode          String?
   vendorProductCode    String?
@@ -910,7 +920,6 @@ model GRNItem {
   id                 String             @id @default(uuid())
   grnId              String
   itemId             String?
-  productId          String?
   productName        String?
   poItemId           String?
   receivedQuantity   Decimal
@@ -974,7 +983,6 @@ model PurchaseReturnItem {
   id             String         @id @default(uuid())
   returnId       String
   itemId         String?
-  productId      String?
   productName    String
   productCode    String
   batchNumber    String?
@@ -1080,7 +1088,6 @@ model Warehouse {
   productionOrders  ProductionOrder[]
   batches           StockBatch[]
   stockTransactions StockTransaction[]
-  productionEntries ProductionEntry[]
   branch            Branch?            @relation(fields: [branchId], references: [id])
   company           Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
 
@@ -1099,19 +1106,16 @@ model StockBatch {
   manufacturingDate  DateTime?
   expiryDate         DateTime?
   isDepleted         Boolean             @default(false)
-  variantId          String?
   createdAt          DateTime            @default(now())
   updatedAt          DateTime            @updatedAt
   dispatchItems      DispatchItem[]
   materialIssueItems MaterialIssueItem[]
-  variant            ProductVariant?     @relation(fields: [variantId], references: [id])
   warehouse          Warehouse           @relation(fields: [warehouseId], references: [id])
   item               Item                @relation(fields: [itemId], references: [id], onDelete: Cascade)
   company            Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
   stockTransactions  StockTransaction[]
 
   @@unique([companyId, itemId, warehouseId, batchNumber])
-  @@index([companyId, variantId])
 }
 
 model StockTransaction {
@@ -1203,8 +1207,7 @@ model ProductionOrder {
   updatedAt         DateTime          @updatedAt
   materialIssues    MaterialIssue[]
   productionCost    ProductionCost?
-  productionEntries ProductionEntry[]
-  warehouse         Warehouse         @relation(fields: [warehouseId], references: [id])
+  warehouse         Warehouse       @relation(fields: [warehouseId], references: [id])
   plan              ProductionPlan?   @relation(fields: [planId], references: [id])
   salesOrder        SalesOrder?       @relation(fields: [salesOrderId], references: [id])
   finishedItem      Item              @relation(fields: [finishedItemId], references: [id])
@@ -1241,37 +1244,6 @@ model MaterialIssueItem {
   batch                  StockBatch?   @relation(fields: [batchId], references: [id])
   item                   Item          @relation(fields: [itemId], references: [id])
   materialIssue          MaterialIssue @relation(fields: [materialIssueId], references: [id], onDelete: Cascade)
-}
-
-model ProductionEntry {
-  id                String           @id @default(uuid())
-  companyId         String?
-  productionOrderId String?
-  productId         String?
-  variantId         String?
-  warehouseId       String?
-  batchNumber       String
-  actualQuantity    Decimal
-  unit              String           @default("KG")
-  manufacturingDate DateTime?
-  expiryDate        DateTime?
-  wastageQuantity   Decimal          @default(0)
-  rejectionQuantity Decimal          @default(0)
-  startTime         DateTime         @default(now())
-  endTime           DateTime         @default(now())
-  operatorName      String?
-  machineNumber     String?
-  notes             String?
-  createdById       String?
-  createdAt         DateTime         @default(now())
-  company           Company?         @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  product           Product?         @relation(fields: [productId], references: [id])
-  variant           ProductVariant?  @relation(fields: [variantId], references: [id])
-  warehouse         Warehouse?       @relation(fields: [warehouseId], references: [id])
-  productionOrder   ProductionOrder? @relation(fields: [productionOrderId], references: [id], onDelete: Cascade)
-
-  @@index([companyId, productId])
-  @@index([companyId, batchNumber])
 }
 
 model ProductionCost {
@@ -1475,219 +1447,6 @@ model Leave {
   employee     Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 }
 
-model ProductCategory {
-  id          String   @id @default(uuid())
-  companyId   String
-  name        String
-  code        String?
-  description String?
-  isActive    Boolean  @default(true)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
-
-  @@unique([companyId, name])
-  @@index([companyId, isActive])
-}
-
-model UnitMaster {
-  id        String   @id @default(uuid())
-  companyId String
-  name      String
-  code      String
-  symbol    String?
-  isActive  Boolean  @default(true)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
-
-  @@unique([companyId, code])
-  @@index([companyId, isActive])
-}
-
-model BrandMaster {
-  id          String   @id @default(uuid())
-  companyId   String
-  name        String
-  code        String?
-  description String?
-  isActive    Boolean  @default(true)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
-
-  @@unique([companyId, name])
-  @@index([companyId, isActive])
-}
-
-model Product {
-  id                    String                @id @default(uuid())
-  companyId             String
-  productCode           String
-  productName           String
-  productType           String                @default("FG")
-  brand                 String?
-  category              String
-  description           String?
-  baseUnit              String                @default("KG")
-  purchaseUnit          String?
-  unitConversion        Decimal               @default(1)
-  packagingType         String?
-  dimensions            String?
-  hsnCode               String?
-  gstRate               Decimal               @default(18)
-  barcode               String?
-  imageUrl              String?
-  sellingPrice          Decimal               @default(0)
-  productionUse         Boolean               @default(true)
-  salesAllowed          Boolean               @default(true)
-  productionAllowed     Boolean               @default(true)
-  shelfLifeDays         Int?
-  trackBatch            Boolean               @default(true)
-  trackExpiry           Boolean               @default(false)
-  status                String                @default("ACTIVE")
-  createdById           String?
-  createdAt             DateTime              @default(now())
-  updatedAt             DateTime              @updatedAt
-  leadProducts          LeadProduct[]
-  createdBy             User?                 @relation("CreatedProducts", fields: [createdById], references: [id])
-  company               Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  recipes               ProductRecipe[]
-  recipeMaterialItems   ProductRecipeItem[]   @relation("RecipeMaterialProduct")
-  variants              ProductVariant[]
-  sellingPriceHistories SellingPriceHistory[]
-  productionEntries     ProductionEntry[]
-  salesOrderItems       SalesOrderItem[]
-  VendorProduct         VendorProduct[]
-
-  @@unique([companyId, productCode])
-  @@index([companyId, status])
-  @@index([companyId, productType])
-  @@index([companyId, category])
-}
-
-model ProductVariant {
-  id                    String                @id @default(uuid())
-  companyId             String
-  productId             String
-  packLabel             String
-  sku                   String?
-  packWeight            Decimal
-  packUnit              String                @default("PACK")
-  packagingCost         Decimal               @default(0)
-  sellingPrice          Decimal
-  isCustomPrice         Boolean               @default(true)
-  isActive              Boolean               @default(true)
-  createdAt             DateTime              @default(now())
-  updatedAt             DateTime              @updatedAt
-  product               Product               @relation(fields: [productId], references: [id], onDelete: Cascade)
-  leadProducts          LeadProduct[]
-  salesOrderItems       SalesOrderItem[]
-  sellingPriceHistories SellingPriceHistory[]
-  stockBatches          StockBatch[]
-  productionEntries     ProductionEntry[]
-
-  @@unique([companyId, sku])
-  @@index([companyId, productId])
-}
-
-model SellingPriceHistory {
-  id            String         @id @default(uuid())
-  companyId     String
-  productId     String
-  variantId     String
-  sellingPrice  Decimal
-  effectiveFrom DateTime       @default(now())
-  notes         String?
-  createdById   String?
-  createdAt     DateTime       @default(now())
-  company       Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  product       Product        @relation(fields: [productId], references: [id], onDelete: Cascade)
-  variant       ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
-
-  @@index([companyId, variantId, effectiveFrom])
-  @@index([companyId, productId])
-}
-
-model ProductRecipe {
-  id            String              @id @default(uuid())
-  companyId     String
-  productId     String
-  recipeVersion Int                 @default(1)
-  baseQuantity  Decimal             @default(1.000)
-  baseUnit      String              @default("KG")
-  status        String              @default("ACTIVE")
-  remarks       String?
-  totalQuantity Decimal             @default(1.000)
-  createdById   String?
-  createdAt     DateTime            @default(now())
-  updatedAt     DateTime            @updatedAt
-  product       Product             @relation(fields: [productId], references: [id], onDelete: Cascade)
-  company       Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  items         ProductRecipeItem[]
-
-  @@unique([productId, recipeVersion])
-  @@index([companyId, status])
-  @@index([productId])
-}
-
-model RawMaterial {
-  id           String              @id @default(uuid())
-  companyId    String
-  materialCode String
-  name         String
-  category     String?             @default("Raw Materials")
-  unit         String              @default("KG")
-  standardCost Decimal             @default(0)
-  status       String              @default("ACTIVE")
-  createdAt    DateTime            @default(now())
-  updatedAt    DateTime            @updatedAt
-  recipeItems  ProductRecipeItem[]
-  company      Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
-
-  @@unique([companyId, materialCode])
-  @@unique([companyId, name])
-  @@index([companyId, status])
-  @@index([companyId, category])
-}
-
-model ProductRecipeItem {
-  id                String        @id @default(uuid())
-  recipeId          String
-  rawMaterialId     String?
-  materialProductId String?
-  materialType      String        @default("RM")
-  quantity          Decimal
-  unit              String        @default("KG")
-  remarks           String?
-  rawMaterial       RawMaterial?  @relation(fields: [rawMaterialId], references: [id], onDelete: Cascade)
-  materialProduct   Product?      @relation("RecipeMaterialProduct", fields: [materialProductId], references: [id], onDelete: Cascade)
-  recipe            ProductRecipe @relation(fields: [recipeId], references: [id], onDelete: Cascade)
-
-  @@index([recipeId])
-  @@index([rawMaterialId])
-  @@index([materialProductId])
-}
-
-model LeadProduct {
-  id          String          @id @default(uuid())
-  leadId      String
-  productId   String
-  variantId   String?
-  quantity    Decimal         @default(1)
-  unit        String          @default("KG")
-  unitPrice   Decimal         @default(0)
-  totalAmount Decimal         @default(0)
-  createdAt   DateTime        @default(now())
-  variant     ProductVariant? @relation(fields: [variantId], references: [id])
-  product     Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
-  lead        Lead            @relation(fields: [leadId], references: [id], onDelete: Cascade)
-
-  @@index([leadId])
-  @@index([productId])
-  @@index([variantId])
-}
-
 model VendorSettlement {
   id                   String         @id
   companyId            String
@@ -1819,4 +1578,107 @@ model UserSessionLog {
   @@index([companyId, userId, workDate])
   @@index([companyId, workDate])
   @@index([userId, isActive])
+}
+
+model EmailConfig {
+  id           String    @id @default(uuid())
+  companyId    String    @unique
+  providerType String    @default("GMAIL") // GMAIL | CUSTOM_SMTP
+  smtpHost     String
+  smtpPort     Int       @default(465)
+  smtpSecure   Boolean   @default(true)
+  smtpUser     String
+  smtpPass     String
+  fromName     String
+  fromEmail    String
+  replyToEmail String?
+  isActive     Boolean   @default(true)
+  lastTestedAt DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  company      Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+}
+
+model EmailLog {
+  id           String   @id @default(uuid())
+  companyId    String
+  entityType   String   // QUOTATION | PROFORMA_INVOICE | TEST
+  entityId     String?
+  leadId       String?
+  toEmail      String
+  ccEmail      String?
+  subject      String
+  body         String
+  status       String   @default("SENT") // SENT | FAILED
+  errorMessage String?
+  sentById     String?
+  sentAt       DateTime @default(now())
+  company      Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  lead         Lead?    @relation(fields: [leadId], references: [id], onDelete: SetNull)
+
+  @@index([companyId, entityType, entityId])
+  @@index([leadId])
+}
+
+model ProformaInvoice {
+  id                   String                @id @default(uuid())
+  companyId            String
+  piNumber             String                @unique
+  piDate               DateTime              @default(now())
+  dueDate              DateTime?
+  leadId               String?
+  quotationId          String?
+  customerId           String?
+  customerName         String
+  customerEmail        String?
+  customerPhone        String?
+  customerGstin        String?
+  billingAddress       String?
+  customerPoNumber     String?
+  customerPoDate       DateTime?
+  customerPoAttachment String?
+  subTotal             Decimal               @default(0)
+  discountAmount       Decimal               @default(0)
+  taxAmount            Decimal               @default(0)
+  grandTotal           Decimal               @default(0)
+  advancePercent       Decimal               @default(100)
+  advanceAmount        Decimal               @default(0)
+  paidAmount           Decimal               @default(0)
+  status               String                @default("DRAFT") // DRAFT | SENT | PARTIAL_PAID | PAID | CONVERTED | CANCELLED
+  sentAt               DateTime?
+  sentToEmail          String?
+  bankDetails          String?
+  termsAndConditions   String?
+  notes                String?
+  salesOrderId         String?
+  createdById          String?
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+  company              Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  lead                 Lead?                 @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  quotation            Quotation?            @relation(fields: [quotationId], references: [id], onDelete: SetNull)
+  customer             Customer?             @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  salesOrder           SalesOrder?           @relation("PIOrder", fields: [salesOrderId], references: [id], onDelete: SetNull)
+  items                ProformaInvoiceItem[]
+
+  @@index([companyId, leadId])
+  @@index([companyId, status])
+}
+
+model ProformaInvoiceItem {
+  id                String          @id @default(uuid())
+  proformaInvoiceId String
+  productCode       String?
+  productName       String
+  hsnCode           String?
+  description       String?
+  quantity          Decimal
+  unit              String          @default("KG")
+  unitRate          Decimal
+  discountPercent   Decimal         @default(0)
+  taxableAmount     Decimal         @default(0)
+  taxRate           Decimal         @default(18)
+  taxAmount         Decimal         @default(0)
+  totalAmount       Decimal
+  proformaInvoice   ProformaInvoice @relation(fields: [proformaInvoiceId], references: [id], onDelete: Cascade)
 }
